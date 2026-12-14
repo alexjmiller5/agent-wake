@@ -271,8 +271,9 @@ def rex_disk_owner(job):
 def native_rex_disk_owner(job):
     block = job["rex_block"]
     try:
-        records = rex_json("block", "call", "-s", block, "-b", block, "program_resume_records")["records"]
-        foreground = rex_json("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
+        target = ("block", "call", "-s", block, "-b", block)
+        records = rex_json(*target, "program_resume_records", env=job["env"])["records"]
+        foreground = rex_json(*target, "process", env=job["env"]).get("foreground") or {}
         if foreground.get("user_id") != os.getuid():
             return "unknown"
         pid = foreground["pid"]
@@ -524,7 +525,8 @@ def arm_disk_watch(argv):
         disk_free_gib()
     except OSError as error:
         parser.error(f"Could not inspect the Mac mini Data volume: {error}")
-    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("XDG_")}
+    env = {k: v for k, v in os.environ.items()
+           if k in (*ENV_KEYS, "AGENT_WAKE_REX_OWNER_COMMAND") or k.startswith("XDG_")}
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
     job = {"id": secrets.token_hex(4), "trigger": "watch-disk", "args": [str(opts.gib)],
            "every": opts.every, "rex_block": opts.block, "agent": "codex",
@@ -680,9 +682,9 @@ def saved_jobs():
             yield path, row
 
 
-def rex_json(*args):
+def rex_json(*args, env=None):
     result = subprocess.run(["rex", "--autostart=false", "--timeout=2s", *args],
-                            capture_output=True, text=True, timeout=3, check=True)
+                            capture_output=True, text=True, timeout=3, check=True, env=env)
     return json.loads(result.stdout) if result.stdout.startswith("{") else {}
 
 

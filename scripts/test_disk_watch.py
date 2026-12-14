@@ -87,13 +87,14 @@ class DiskWatchTests(unittest.TestCase):
             self.assertEqual(aw.rex_disk_owner(self.job), "gone")
 
     def test_native_rex_requires_the_current_process_and_conversation(self):
-        self.job["env"].clear()
+        self.job["env"] = {"PATH": "/example/bin"}
         record = {"trusted": True, "chosen": True, "program": "codex", "owner": {"pid": 401},
                   "command": ["codex", "resume", "session", "--no-daemon"]}
         foreground = {"user_id": os.getuid(), "pid": 401}
-        with patch.object(aw, "rex_json", side_effect=[{"records": [record]}, {"foreground": foreground}]), \
+        with patch.object(aw, "rex_json", side_effect=[{"records": [record]}, {"foreground": foreground}]) as rex, \
              patch.object(aw.subprocess, "check_output", return_value="start time\n"):
             self.assertEqual(aw.rex_disk_owner(self.job), "owned")
+        self.assertTrue(all(call.kwargs["env"] == self.job["env"] for call in rex.call_args_list))
         self.assertEqual(self.job["rex_process"], {"pid": 401, "started": "start time"})
         record["command"][2] = "different"
         with patch.object(aw, "rex_json", side_effect=[{"records": [record]}, {"foreground": foreground}]):
