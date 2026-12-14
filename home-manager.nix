@@ -40,7 +40,7 @@ in {
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     { home.packages = [ executable ]; }
-    (lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+    (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
       launchd.agents.agent-wake = {
         enable = true;
         config = {
