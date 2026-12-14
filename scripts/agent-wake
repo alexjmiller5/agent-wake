@@ -1,0 +1,1391 @@
+#!/usr/bin/env python3
+"""agent-wake: message the calling agent when something it waits on happens.
+
+    agent-wake <trigger> [args] [--say TEXT] [--every SECONDS] [--for HOURS]
+    agent-wake status [--mine] [--json]
+    agent-wake doctor [--recover ID [--apply]]
+    agent-wake ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
+    agent-wake watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
+
+Triggers: laptop [host] | unlock | mini-screen | disk [GB] | verdict <id> |
+gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
+
+The managed login worker checks saved wakes and delivers to their exact native
+conversation. Verdict waits stay open unless an explicit deadline is supplied.
+Legacy transient jobs and the pane-bound disk watch retain their own lifecycle.
+"""
+
+import argparse
+import concurrent.futures
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import json
+import math
+import os
+import plistlib
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+STATE = Path(os.environ.get("AGENT_WAKE_STATE_DIR") or
+             Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-wake")
+ENV_KEYS = ("PATH", "HOME", "LANG", "CODEX_HOME")
+ENV_PREFIXES = ("AGENT_", "XDG_")
+VERDICT_URL = "VERDICT_URL"
+VERDICT_COMMAND = "VERDICT_PROXY_HEADERS_COMMAND"
+
+# name: (min args, max args, poll seconds, default hours, what it waits for)
+TRIGGERS = {
+    "laptop": (0, 1, 120, 72, lambda a: f"the laptop ({a[0] if a else 'configured host'}) answers ssh"),
+    "unlock": (0, 0, 120, 72, lambda a: "the configured unlock check succeeds"),
+    "mini-screen": (0, 0, 120, 72, lambda a: "this Mac's screen is unlocked"),
+    "disk": (0, 1, 300, 72, lambda a: f"at least {a[0] if a else 15} GB is free on disk"),
+    "verdict": (1, 1, 5, 168, lambda a: f"Verdict review {a[0]} is done"),
+    "gh-run": (2, 2, 120, 24, lambda a: f"GitHub run {a[1]} in {a[0]} finished"),
+    "cmd": (1, 1, 120, 72, lambda a: f"`{a[0]}` succeeds"),
+}
+
+
+def trigger_aliases():
+    return json.loads(os.environ.get("AGENT_WAKE_TRIGGER_ALIASES", "{}"))
+
+
+def canonical_trigger(name):
+    return trigger_aliases().get(name, name)
+
+
+def make_job(trigger, args, *, pane, herdr_session, agent_session, env, now, say=None, every=None, hours=None):
+    canonical = canonical_trigger(trigger)
+    if canonical not in TRIGGERS:
+        raise SystemExit(f"unknown trigger {trigger!r}; one of: {', '.join(TRIGGERS)}")
+    lo, hi, poll, default_hours, _ = TRIGGERS[canonical]
+    if not lo <= len(args) <= hi:
+        raise SystemExit(f"{trigger} takes {lo}-{hi} argument(s), got {len(args)}")
+    return {
+        "id": secrets.token_hex(4), "trigger": trigger, "args": args, "say": say,
+        "every": every or poll, "deadline": now + 3600 * (hours or default_hours),
+        "pane": pane, "herdr_session": herdr_session, "agent_session": agent_session,
+        "env": env, "armed": now,
+    }
+
+
+def describe(job):
+    return TRIGGERS[canonical_trigger(job["trigger"])][4](job["args"])
+
+
+def sh(job, argv, timeout=60, *, input=None, env=None):
+    try:
+        return subprocess.run(argv, env=job["env"] if env is None else env, cwd=job.get("cwd") if job["trigger"] == "cmd" else None,
+                              capture_output=True, text=True, timeout=timeout, input=input)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def check(job):
+    """(True, detail) fired, (False, None) not yet, ("gone", detail) can never fire."""
+    t, a = canonical_trigger(job["trigger"]), job["args"]
+    if t == "laptop":
+        host = a[0] if a else job["env"].get("AGENT_WAKE_LAPTOP_HOST") or os.environ.get("AGENT_WAKE_LAPTOP_HOST")
+        if not host:
+            return ("gone", "no SSH host configured")
+        r = sh(job, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "true"], 30)
+        return (bool(r and r.returncode == 0), None)
+    if t == "unlock":
+        command = job["env"].get("AGENT_WAKE_UNLOCK_CHECK") or os.environ.get("AGENT_WAKE_UNLOCK_CHECK")
+        if not command:
+            return ("gone", "no unlock check configured")
+        r = sh(job, ["/bin/sh", "-c", command])
+        return (bool(r and r.returncode == 0), None)
+    if t == "mini-screen":
+        r = sh(job, ["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"])
+        try:
+            user = plistlib.loads(r.stdout.encode())["IOConsoleUsers"][0]
+        except Exception:
+            return (False, None)
+        return (user.get("kCGSessionLoginDoneKey") is True and not user.get("CGSSessionScreenIsLocked"), None)
+    if t == "disk":
+        root = "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
+        return (shutil.disk_usage(root).free / 1e9 >= float(a[0] if a else 15), None)
+    if t == "verdict":
+        env = {k: v for k, v in job["env"].items() if k not in (
+            VERDICT_URL, VERDICT_COMMAND, "VERDICT_PROXY_HEADERS",
+        )} | verdict_route(job["env"])
+        r = sh(job, ["verdict", "wait", a[0], "--timeout", "3600"], 3700, env=env)
+        if r and r.returncode == 4:
+            return ("gone", "the review no longer exists")
+        if r and r.returncode == 5:
+            return (False, "unreachable")
+        return (bool(r and r.returncode == 0), None)
+    if t == "gh-run":
+        r = sh(job, ["gh", "run", "view", a[1], "-R", a[0], "--json", "status,conclusion"])
+        try:
+            run = json.loads(r.stdout)
+        except Exception:
+            return (False, None)
+        return (run.get("status") == "completed", f"conclusion: {run.get('conclusion') or 'none'}")
+    if t == "cmd":
+        r = sh(job, ["/bin/sh", "-c", a[0]])
+        return (bool(r and r.returncode == 0), None)
+    raise SystemExit(f"unknown trigger {t}")
+
+
+def message(job, detail=None):
+    if job["say"]:
+        return job["say"] + (f" ({detail})" if detail else "")
+    t, a = job["trigger"], job["args"]
+    if t == "verdict":
+        return (f"agent-wake: Verdict review {a[0]} is done. Read it with `verdict show {a[0]}`, "
+                f"apply the answers, then `verdict close {a[0]}`.")
+    extra = f" ({detail})" if detail else ""
+    return f"agent-wake: {describe(job)}{extra}. Continue the work that was waiting on it."
+
+
+def pi_request(path, session, **payload):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        try:
+            connection.connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            return "gone"
+        except OSError:
+            return None
+        try:
+            connection.sendall(json.dumps({"session": session, **payload}).encode())
+            connection.shutdown(socket.SHUT_WR)
+            with connection.makefile("rb") as reply:
+                return reply.readline(32).decode().strip()
+        except (OSError, UnicodeError):
+            return None
+
+
+def deliver(job, text, sleep, attempts=30):
+    if job.get("agent") == "codex":
+        result = sh(job, ["codex", "queue", "--thread", job["agent_session"], "--message", text])
+        return "delivered" if result and result.returncode == 0 else "undeliverable"
+    if job.get("pi_socket"):
+        for attempt in range(attempts):
+            reply = pi_request(job["pi_socket"], job["agent_session"], id=job["id"], text=text)
+            if reply == "busy":
+                if attempt + 1 < attempts:
+                    sleep(60)
+                continue
+            return {"accepted": "delivered", "gone": "pane-gone", "session-mismatch": "pane-changed"}.get(
+                reply, "undeliverable",
+            )
+        return "undeliverable"
+    if job.get("agent") in ("claude", "pi"):
+        for _ in range(attempts):
+            located = sh(job, ["herdr-native", "locate", "--agent", job["agent"],
+                               "--session", job["agent_session"]])
+            try:
+                if not located or located.returncode:
+                    return "pane-gone"
+                identity = json.loads(located.stdout)
+                if (identity["runtime"] != "core" or identity["agent"] != job["agent"]
+                        or identity["agent_session"]["value"] != job["agent_session"]):
+                    return "pane-changed"
+                terminal = identity["terminal_id"]
+                if not isinstance(terminal, str) or not terminal:
+                    return "pane-gone"
+            except (ValueError, KeyError, TypeError):
+                return "pane-gone"
+            request = {"jsonrpc": "2.0", "id": 1, "method": "terminal.send",
+                       "params": {"terminal": terminal, "text": text, "if": "idle"}}
+            sent = sh(job, ["herdr-core", "connect"], input=json.dumps(request) + "\n")
+            try:
+                reply = json.loads(sent.stdout)
+                kind = reply.get("error", {}).get("data", {}).get("kind")
+                if kind in ("blocked", "status_mismatch"):
+                    if attempts == 1:
+                        return "blocked"
+                    sleep(60)
+                    continue
+                return ("delivered" if sent.returncode == 0
+                        and reply.get("result", {}).get("started") is True else "undeliverable")
+            except (AttributeError, ValueError, TypeError):
+                return "undeliverable"  # An uncertain send must never be replayed.
+        return "undeliverable"
+    base = ["herdr", "--session", job["herdr_session"]]
+    for _ in range(attempts):
+        r = sh(job, base + ["agent", "get", job["pane"]])
+        try:
+            agent = json.loads(r.stdout)["result"]["agent"]
+        except Exception:
+            return "pane-gone"
+        if job["agent_session"] and agent.get("agent_session", {}).get("value") != job["agent_session"]:
+            return "pane-changed"
+        if agent.get("agent_status") != "blocked":
+            p = sh(job, base + ["agent", "prompt", job["pane"], text])
+            if p and p.returncode == 0:
+                return "delivered"
+        if attempts == 1 and agent.get("agent_status") == "blocked":
+            return "blocked"
+        sleep(60)
+    return "undeliverable"
+
+
+UNREACHABLE_LIMIT = 1800  # seconds a Verdict server may stay unreachable (a test server never returns)
+
+
+def rex_disk_owner(job):
+    block = job["rex_block"]
+    original = job.get("rex_process")
+    env = job["env"] | {"CODEX_THREAD_ID": job["agent_session"]}
+    helper = env.get("AGENT_WAKE_REX_OWNER_COMMAND") or os.environ.get("AGENT_WAKE_REX_OWNER_COMMAND")
+    if not helper:
+        return native_rex_disk_owner(job)
+    result = sh(job, [*json.loads(helper), "close", "--dry-run", "--agent", "codex", "--block", block],
+                timeout=12, env=env)
+    if result is not None and result.returncode == 0:
+        try:
+            proof = json.loads(result.stdout)
+            process = {"pid": proof["pid"], "started": proof["started"]}
+        except (ValueError, KeyError, TypeError):
+            return "unknown"
+        if original is not None and original != process:
+            return "gone"
+        job["rex_process"] = process
+        return "owned"
+    errors = result.stderr.splitlines() if result else []
+    if (f'Error: block target "{block}" not found' in errors
+            or "Rex ownership check: Native identity did not match the Rex block" in errors):
+        return "gone"
+    if original is not None:
+        process = sh(job, ["/bin/ps", "-o", "lstart=", "-p", str(original["pid"])], timeout=5)
+        if process and not process.stderr:
+            if process.returncode == 1 and not process.stdout.strip():
+                return "gone"
+            if process.returncode == 0 and process.stdout.strip() != original["started"]:
+                return "gone"
+    return "unknown"
+
+
+def native_rex_disk_owner(job):
+    block = job["rex_block"]
+    try:
+        records = rex_json("block", "call", "-s", block, "-b", block, "program_resume_records")["records"]
+        foreground = rex_json("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
+        if foreground.get("user_id") != os.getuid():
+            return "unknown"
+        pid = foreground["pid"]
+        expected = ["codex", "resume", job["agent_session"]]
+        trusted = [row for row in records if row.get("trusted") and row.get("chosen")
+                   and row.get("owner", {}).get("pid") == pid and row.get("program") == "codex"]
+        if not trusted:
+            return "unknown"
+        if not any(row.get("command", [])[:3] == expected for row in trusted):
+            return "gone"
+        started = subprocess.check_output(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                                          text=True, timeout=2).strip()
+        proof = {"pid": pid, "started": started}
+        if not started:
+            return "unknown"
+        if job.get("rex_process", proof) != proof:
+            return "gone"
+        job["rex_process"] = proof
+        return "owned"
+    except subprocess.CalledProcessError as error:
+        return "gone" if f'block target "{block}" not found' in (error.stderr or "") else "unknown"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def disk_free_gib():
+    return shutil.disk_usage("/System/Volumes/Data").free / 1024**3
+
+
+def run_disk_watch(job, sleep, clock):
+    threshold = float(job["args"][0])
+    critical_threshold = min(3, threshold / 2)
+    episode = set()
+    retry_at = 0
+    while True:
+        owner = rex_disk_owner(job)
+        if owner == "gone":
+            return "pane-gone"
+        if owner == "owned":
+            try:
+                free = disk_free_gib()
+            except OSError:
+                sleep(job["every"])
+                continue
+            if free >= threshold + 1:
+                episode.clear()
+            if free < threshold:
+                severity = "critical" if free < critical_threshold else "low"
+                notify = not episode or (severity == "critical" and "critical" not in episode)
+                if notify or clock() >= retry_at:
+                    owner = rex_disk_owner(job)
+                    if owner == "gone":
+                        return "pane-gone"
+                    if owner == "owned":
+                        alert = (f"Disk watch {severity}: {free:.2f} GiB free on the Mac mini "
+                                 f"(watch threshold {threshold:g} GiB). Use the disk-cleanup "
+                                 "skill for one safe pass. Recheck the exact Rex owner before "
+                                 "mutating disk state. The existing session-bound watch stays armed.")
+                        status = deliver(job, alert, sleep)
+                        if status != "delivered":
+                            print(f"{job['id']} disk watch delivery: {status}", flush=True)
+                        episode.add(severity)
+                        retry_at = clock() + 1800
+        sleep(job["every"])
+
+
+def run(job, sleep=time.sleep, clock=time.time):
+    if job["trigger"] == "watch-disk":
+        return run_disk_watch(job, sleep, time.monotonic if clock is time.time else clock)
+    unreachable_since = None
+    while clock() < job["deadline"]:
+        fired, detail = check(job)
+        if detail == "unreachable":
+            unreachable_since = unreachable_since or clock()
+            if clock() - unreachable_since > UNREACHABLE_LIMIT:
+                return "unreachable"  # silent: nobody is waiting on a server that is gone
+        else:
+            unreachable_since = None
+        if fired == "gone":
+            deliver(job, f"agent-wake: stopped waiting: {describe(job)} can no longer happen ({detail}).", sleep)
+            return "gone"
+        if fired:
+            return deliver(job, message(job, detail), sleep)
+        sleep(job["every"])
+    hours = (job["deadline"] - job["armed"]) / 3600
+    result = deliver(job, f"agent-wake: gave up waiting for {describe(job)} after {hours:g} h.", sleep)
+    return "timed-out" if result == "delivered" else result
+
+
+def agent_identity(env):
+    shell = env.get("AGENT_SHELL", "")
+    if shell == "claude" and env.get("AGENT_OP_SESSION", "").startswith("claude-"):
+        return ("claude", env["AGENT_OP_SESSION"][len("claude-"):])
+    if shell == "codex" and env.get("CODEX_THREAD_ID"):
+        return ("codex", env["CODEX_THREAD_ID"])
+    if shell == "pi" and env.get("PI_SESSION_FILE"):
+        return ("pi", env["PI_SESSION_FILE"])
+    return None
+
+
+def resolve_context():
+    ident = agent_identity(os.environ)
+    if not ident:
+        raise SystemExit("cannot tell which agent session this is; pass --pane and --herdr-session")
+    helper = os.environ.get("AGENT_WAKE_HERDR_SESSION_COMMAND")
+    command = json.loads(helper) if helper else ["herdr-session"]
+    try:
+        out = subprocess.run([*command, "current", "--agent", ident[0],
+                              "--session-id", ident[1]], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise SystemExit("native session lookup requires a configured Herdr session command") from None
+    try:
+        cur = json.loads(out.stdout)
+        if out.returncode:
+            raise ValueError("session lookup failed")
+        return cur
+    except Exception:
+        raise SystemExit(f"this session's Herdr pane is unknown ({out.stderr.strip() or out.stdout.strip()})")
+
+
+def label(job_id):
+    return f"agent-wake.{job_id}"
+
+
+def resolve_target(pane, herdr_session):
+    if pane:
+        return pane, herdr_session, None, None
+    ident = agent_identity(os.environ)
+    if ident and ident[0] == "codex":
+        return None, herdr_session, ident[1], "codex"
+    cur = resolve_context()
+    if cur.get("runtime") == "core":
+        if (not ident or cur.get("agent") != ident[0]
+                or cur.get("agent_session", {}).get("value") != ident[1]
+                or not cur.get("terminal_id")):
+            raise SystemExit("native session identity does not match the caller")
+        return None, herdr_session, ident[1], ident[0]
+    return cur["pane_id"], cur["herdr_session"], cur["agent_session"]["value"], None
+
+
+def target(job):
+    if job.get("agent") == "codex":
+        return f"Codex thread {job['agent_session']}"
+    if job.get("agent"):
+        return f"{job['agent'].title()} session {job['agent_session']}"
+    return f"pane {job['pane']}"
+
+
+def verdict_route(env):
+    origin = env.get(VERDICT_URL)
+    if not origin:
+        return {}
+    route = {VERDICT_URL: origin}
+    if urlsplit(origin).scheme == "https" and env.get(VERDICT_COMMAND):
+        route[VERDICT_COMMAND] = env[VERDICT_COMMAND]
+    return route
+
+
+def submit(job_file):
+    script = STATE / "agent-wake"
+    log = str(job_file.with_suffix(".log"))
+    # Jobs use a state copy. Replace it atomically for concurrently starting jobs.
+    with tempfile.TemporaryDirectory(dir=STATE) as directory:
+        staging = Path(directory) / script.name
+        shutil.copyfile(__file__, staging)
+        staging.replace(script)
+    subprocess.run(["/bin/launchctl", "submit", "-l", label(job_file.stem), "-o", log, "-e", log, "--",
+                    sys.executable, str(script), "run", str(job_file)], check=True)
+
+
+def destination(ns):
+    pi_socket = None
+    mode = "native"
+    identity = agent_identity(os.environ)
+    if (not ns.pane and os.environ.get("REX_BLOCK")
+            and not os.environ.get("HC_TERMINAL_ID") and os.environ.get("HERDR_ENV") != "1"
+            and identity and identity[0] in ("claude", "pi")):
+        agent, session = identity
+        if agent == "claude":
+            if ns.trigger != "verdict":
+                raise SystemExit("Rex Claude has no native wake channel available; no wake was armed")
+            mode = "resume-only"
+        else:
+            pi_socket = os.environ.get("AGENT_WAKE_PI_SOCKET")
+            if not pi_socket or pi_request(pi_socket, session) != "ready":
+                raise SystemExit("this Rex Pi session has no verified native wake inbox; no wake was armed")
+            mode = "pi-inbox"
+        pane, hs = None, None
+    else:
+        pane, hs, session, agent = resolve_target(ns.pane, ns.herdr_session)
+    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
+    env |= verdict_route(os.environ)
+    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
+    return {"agent": agent, "agent_session": session, "pane": pane, "herdr_session": hs,
+            "mode": mode, "pi_socket": pi_socket, "env": env}
+
+
+def arm(ns):
+    owner = destination(ns)
+    if ns.resume and owner["agent"] != "codex":
+        raise SystemExit("--resume requires a Codex conversation")
+    job = make_job(ns.trigger, ns.args, pane=owner["pane"], herdr_session=owner["herdr_session"],
+                   agent_session=owner["agent_session"], env=owner["env"], now=time.time(),
+                   say=ns.say, every=ns.every, hours=ns.hours)
+    job.update(owner, phase="waiting", next_check=job["armed"], resume=ns.resume)
+    if ns.trigger == "laptop" and not job["args"]:
+        host = owner["env"].get("AGENT_WAKE_LAPTOP_HOST")
+        if not host:
+            raise SystemExit("pass an SSH host or set AGENT_WAKE_LAPTOP_HOST")
+        job["args"] = [host]
+    if canonical_trigger(ns.trigger) == "unlock" and not owner["env"].get("AGENT_WAKE_UNLOCK_CHECK"):
+        raise SystemExit("set AGENT_WAKE_UNLOCK_CHECK to a command that succeeds when unlocked")
+    if ns.trigger == "cmd":
+        job["cwd"] = os.getcwd()
+    if ns.trigger == "verdict":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ns.args[0]):
+            raise SystemExit("an exact Verdict review ID is required")
+        if not owner["env"].get(VERDICT_URL):
+            raise SystemExit("set VERDICT_URL before arming this review")
+        job["deadline"] = job["deadline"] if ns.hours else None
+        job["every"] = ns.every or 15
+        job["task"] = os.environ.get("VERDICT_TASK_ID") or None
+        job["review_url"] = os.environ.get("VERDICT_REVIEW_URL")
+    duplicate, note = save_wake(job)
+    chosen = duplicate or job
+    healthy = worker_healthy()
+    verb = "reused" if duplicate else "armed" if healthy else "saved"
+    tail = ""
+    if chosen.get("mode") == "resume-only":
+        tail += "; Rex Claude can recover this review on resume, live delivery is unavailable"
+    if not healthy and chosen.get("phase"):
+        tail += "; worker has no recent heartbeat, run agent-wake doctor"
+    print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
+
+
+def arm_disk_watch(argv):
+    parser = argparse.ArgumentParser(prog="agent-wake watch-disk")
+    parser.add_argument("gib", nargs="?", type=float, default=10)
+    parser.add_argument("--every", type=float, default=30)
+    parser.add_argument("--block", default=os.environ.get("REX_BLOCK"))
+    opts = parser.parse_args(argv)
+    if not (math.isfinite(opts.gib) and opts.gib > 0
+            and math.isfinite(opts.every) and opts.every >= 15):
+        parser.error("Use a finite positive GiB threshold and a check interval of at least 15 seconds")
+    ident = agent_identity(os.environ)
+    if not opts.block or not ident or ident[0] != "codex":
+        parser.error("A verified Rex block and this Codex thread are required")
+    try:
+        disk_free_gib()
+    except OSError as error:
+        parser.error(f"Could not inspect the Mac mini Data volume: {error}")
+    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("XDG_")}
+    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
+    job = {"id": secrets.token_hex(4), "trigger": "watch-disk", "args": [str(opts.gib)],
+           "every": opts.every, "rex_block": opts.block, "agent": "codex",
+           "agent_session": ident[1], "env": env, "armed": time.time()}
+    if rex_disk_owner(job) != "owned":
+        parser.error("Could not verify that this Codex thread owns the exact Rex block")
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "disk-watch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        jobs = subprocess.check_output(["/bin/launchctl", "list"], text=True)
+        labels = {line.split()[-1] for line in jobs.splitlines() if line.split()}
+        for path in STATE.glob("*.json"):
+            if label(path.stem) not in labels:
+                continue
+            try:
+                existing = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue
+            if existing.get("trigger") == "watch-disk":
+                parser.error(f"Disk watch {path.stem} is already running on this host")
+        path = STATE / f"{job['id']}.json"
+        path.write_text(json.dumps(job))
+        try:
+            submit(path)
+        except (OSError, subprocess.SubprocessError):
+            path.unlink(missing_ok=True)
+            raise
+    print(f"armed {job['id']}: checks every {opts.every:g} s below {opts.gib:g} GiB "
+          f"until Rex block {opts.block} closes")
+
+
+def run_job(path):
+    job = json.loads(Path(path).read_text())
+    result = run(job)
+    print(f"{time.strftime('%F %T')} {job['id']} {result}", flush=True)
+    Path(path).unlink(missing_ok=True)
+    if result in ("delivered", "timed-out", "gone", "pane-changed", "pane-gone", "unreachable"):
+        Path(path).with_suffix(".log").unlink(missing_ok=True)
+    subprocess.run(["/bin/launchctl", "remove", label(job["id"])])  # ends this process
+
+
+def cancel(job_id):
+    subprocess.run(["/bin/launchctl", "remove", label(job_id)])
+    for suffix in (".json", ".log"):
+        (STATE / f"{job_id}{suffix}").unlink(missing_ok=True)
+    print(f"cancelled {job_id}")
+
+
+def rebind_verdict(job_id, review_id, old_origin, recover_unregistered=False):
+    if not re.fullmatch(r"[0-9a-f]{8}", job_id):
+        raise SystemExit("an exact wake ID is required")
+    route = verdict_route(os.environ)
+    origin = route.get(VERDICT_URL, "")
+    destination = urlsplit(origin)
+    if ((origin == old_origin and not recover_unregistered)
+            or destination.scheme not in ("http", "https")
+            or not destination.hostname or destination.username is not None
+            or destination.path not in ("", "/") or destination.query or destination.fragment
+            or (destination.scheme == "https" and VERDICT_COMMAND not in route)):
+        raise SystemExit("set the destination Verdict origin and its matching command for HTTPS")
+    path = STATE / f"{job_id}.json"
+    try:
+        original = path.read_bytes()
+    except FileNotFoundError:
+        raise SystemExit(f"wake {job_id} has no receipt; reconcile delivery first") from None
+    job = json.loads(original)
+    if (job["id"] != job_id or job["trigger"] != "verdict" or job["args"] != [review_id]
+            or job["env"].get(VERDICT_URL) != old_origin or not job.get("agent_session")
+            or (job.get("deadline") is not None and job["deadline"] - time.time() <= 300)):
+        raise SystemExit("wake identity, origin, or remaining deadline does not match")
+    if job.get("phase"):
+        with store_lock():
+            if recover_unregistered or job["phase"] != "waiting" or read_record(path) != job:
+                raise SystemExit("Only an unchanged waiting wake can be rebound")
+            job["env"] = {k: v for k, v in job["env"].items() if k not in (
+                VERDICT_URL, VERDICT_COMMAND, "VERDICT_PROXY_HEADERS",
+            )} | route
+            job.update(next_check=time.time(), last_ok_at=None, failures=0, error=None)
+            write_record(path, job)
+        print(f"rebound {job_id}: review {review_id} wakes {target(job)} at {origin}")
+        return
+
+    launchctl = "/bin/launchctl"
+    service = label(job_id)
+    current = subprocess.run([launchctl, "list", service], capture_output=True, text=True)
+    pid = re.search(r'^\s*"PID" = (\d+);$', current.stdout, re.MULTILINE)
+    if recover_unregistered:
+        if current.returncode != 113:
+            raise SystemExit(f"wake {job_id} is not conclusively unregistered in this launchd session")
+    elif current.returncode or not pid or f'"{path}";' not in current.stdout:
+        raise SystemExit(f"wake {job_id} is not running in this launchd session; reconcile delivery first")
+    with tempfile.TemporaryDirectory(dir=STATE) as directory:
+        pending = Path(directory) / path.name
+        job["env"] = {k: v for k, v in job["env"].items() if k not in (
+            VERDICT_URL, VERDICT_COMMAND, "VERDICT_PROXY_HEADERS",
+        )} | route
+        pending.write_text(json.dumps(job))
+        if not recover_unregistered:
+            subprocess.run([launchctl, "remove", service], check=True, capture_output=True)
+        status = subprocess.run([launchctl, "list", service], capture_output=True)
+        if status.returncode != 113 or (pid and subprocess.run(
+            ["/bin/ps", "-p", pid[1]], capture_output=True,
+        ).returncode != 1) or not path.exists() or path.read_bytes() != original:
+            raise SystemExit(f"wake {job_id} stop is uncertain; reconcile delivery before any retry")
+        pending.replace(path)
+    try:
+        submit(path)
+    except (OSError, subprocess.CalledProcessError):
+        raise SystemExit(f"wake {job_id} submit is uncertain; preserve its receipt and reconcile before retry") from None
+    print(f"rebound {job_id}: review {review_id} wakes {target(job)} at {origin}")
+
+
+# One supervisor owns deliveries. CLI updates serialize with the worker's
+# short state transactions, while transport calls run outside that lock.
+ACTIVE_PHASES = {"waiting", "ready", "sending", "queued", "uncertain"}
+HISTORY_SECONDS = 30 * 86400
+
+
+def write_record(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as staging:
+        temporary = Path(staging.name)
+        try:
+            json.dump(data, staging)
+            staging.flush()
+            os.fsync(staging.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def store_lock():
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "store.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def read_record(path):
+    try:
+        row = json.loads(path.read_text())
+        if isinstance(row, dict):
+            return row
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def saved_jobs():
+    for path in sorted(STATE.glob("*.json")):
+        row = read_record(path)
+        if row and row.get("id") == path.stem and canonical_trigger(row.get("trigger")) in (*TRIGGERS, "watch-disk"):
+            yield path, row
+
+
+def rex_json(*args):
+    result = subprocess.run(["rex", "--autostart=false", "--timeout=2s", *args],
+                            capture_output=True, text=True, timeout=3, check=True)
+    return json.loads(result.stdout) if result.stdout.startswith("{") else {}
+
+
+def rex_hook_owns_block(block, agent):
+    foreground = rex_json("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
+    names = {"codex": {"codex"}, "claude": {"claude", "node"}, "pi": {"pi", "node", "bun"}}
+    if foreground.get("user_id") != os.getuid() or foreground.get("name") not in names[agent]:
+        return False
+    table = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid="], text=True, timeout=2)
+    parents = dict(tuple(map(int, row.split())) for row in table.splitlines())
+    pid = os.getppid()
+    while pid > 1:
+        if pid == foreground.get("pid"):
+            return True
+        pid = parents.get(pid, 0)
+    return False
+
+
+@contextmanager
+def rex_move_lock():
+    directory = STATE / "rex"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "moves.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield directory
+
+
+def rex_pending_session():
+    name = os.environ.get("AGENT_WAKE_REX_SESSION", "Agent Wake Pending")
+    matches = [row["session_id"] for row in rex_json("ls", "--json")["sessions"] if row["label"] == name]
+    if matches:
+        return matches[0] if len(matches) == 1 else None
+    result = rex_json("api", "call", "session.create", json.dumps({"label": name}))
+    return result["session_id"]
+
+
+def rex_wait_lifecycle(action, identity, block):
+    """Move the calling agent's own live, single-pane tab without changing focus."""
+    if not rex_hook_owns_block(block, identity[0]):
+        return
+    with rex_move_lock() as directory:
+        details = rex_json("block", "inspect", block, "-s", block, "--json")
+        current, window = details["session_id"], details["block"].get("window_id")
+        if not window:
+            return
+        path = directory / f"{block}.json"
+        parked = read_record(path)
+        if parked and (parked["owner"] != list(identity) or parked["window"] != window):
+            return
+        if not parked and action == "start":
+            return
+        pending_wake = action == "stop" and any(
+            (job.get("agent"), job.get("agent_session")) == identity and job.get("phase") in ACTIVE_PHASES
+            for _, job in saved_jobs()
+        )
+        if not parked and not pending_wake:
+            return
+        if parked and current not in (parked["origin"], parked["pending"]):
+            path.unlink()
+            return
+        panes = rex_json("block", "ls", "-s", current, "--json")["blocks"]
+        if [pane["block_id"] for pane in panes if pane.get("window_id") == window] != [block]:
+            return
+        if pending_wake:
+            if not parked:
+                pending = rex_pending_session()
+                if not pending or pending == current:
+                    return
+                parked = {"owner": list(identity), "window": window, "origin": current, "pending": pending}
+                write_record(path, parked)
+            destination = parked["pending"]
+        elif parked:
+            destination = parked["origin"]
+        else:
+            return
+        if current != destination:
+            rex_json("window", "move", window, "-s", current, "--to", destination)
+        if not pending_wake:
+            path.unlink()
+
+
+def rex_hook(argv):
+    parser = argparse.ArgumentParser(prog="agent-wake rex-hook")
+    parser.add_argument("agent", choices=("codex", "claude", "pi"))
+    parser.add_argument("action", choices=("start", "stop"))
+    opts = parser.parse_args(argv)
+    block = os.environ.get("REX_BLOCK", "")
+    if not re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", block):
+        return
+    try:
+        if opts.agent == "pi":
+            session = os.environ.get("PI_SESSION_FILE")
+        else:
+            event = json.load(sys.stdin)
+            expected_event = {"start": "UserPromptSubmit", "stop": "Stop"}[opts.action]
+            if event.get("hook_event_name") != expected_event or event.get("agent_id"):
+                return
+            session = event["session_id"]
+        if isinstance(session, str) and session:
+            rex_wait_lifecycle(opts.action, (opts.agent, session), block)
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
+        print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
+
+
+def same_review(row, job):
+    return (job["trigger"] == row["trigger"] == "verdict"
+            and row["args"] == job["args"]
+            and (row.get("agent"), row.get("agent_session"), row.get("pane")) ==
+            (job.get("agent"), job.get("agent_session"), job.get("pane"))
+            and row["env"].get(VERDICT_URL) == job["env"].get(VERDICT_URL))
+
+
+def same_wait(row, job):
+    return row.get("phase") in ACTIVE_PHASES and same_review(row, job)
+
+
+def save_wake(job):
+    # Updating a Done Verdict review reopens the same ID. A fresh server
+    # observation distinguishes it from another call for the same delivery.
+    reopenable = {"queued", "uncertain", "acknowledged"}
+    reopen = {}
+    if job["trigger"] == "verdict":
+        candidates = [(path, row) for path, row in saved_jobs()
+                      if row.get("phase") in reopenable and same_review(row, job)]
+        if candidates:
+            state, _ = verdict_state(job)
+            if state and state["status"] == "open":
+                reopen = dict(candidates)
+    with store_lock():
+        superseded = []
+        for path, row in saved_jobs():
+            if not same_review(row, job):
+                continue
+            if not row.get("phase"):
+                registry = legacy_labels()
+                if registry is None or registry.get(label(row["id"])) in (None, "-"):
+                    return row, "; inspect the legacy registration with agent-wake doctor"
+                return row, "; legacy worker is running"
+            if path in reopen and reopen[path] == row:
+                superseded.append((path, row))
+                continue
+            if same_wait(row, job) or row["phase"] == "acknowledged":
+                return row, ""
+        write_record(STATE / f"{job['id']}.json", job)
+        for path, row in superseded:
+            row.update(phase="superseded", finished_at=time.time(), next_check=None)
+            write_record(path, row)
+    return None, ""
+
+
+def verdict_state(job, *, follow=False, show_timeout=15):
+    saved_route = verdict_route(job["env"])
+    current_route = verdict_route(os.environ)
+    route = current_route if (current_route.get(VERDICT_COMMAND) and
+                              current_route.get(VERDICT_URL) == saved_route.get(VERDICT_URL)) else saved_route
+    env = job["env"] | route
+    env.pop("VERDICT_PROXY_HEADERS", None)
+    review = job["args"][0]
+    wait_time = 25
+    if job.get("deadline") is not None:
+        wait_time = min(wait_time, max(0, job["deadline"] - time.time()))
+    if follow and wait_time >= 1:
+        argv = ["verdict", "wait", review, "--timeout", str(int(wait_time))]
+        result = sh(job, argv, timeout=wait_time + 12, env=env)
+        if result and result.returncode == 3:
+            return {"status": "open"}, None
+        if result is None or result.returncode < 0:
+            # Verdict gc can stop a long poll just as the review finishes.
+            result = sh(job, ["verdict", "show", review], timeout=show_timeout, env=env)
+    else:
+        result = sh(job, ["verdict", "show", review], timeout=show_timeout, env=env)
+    if result is None:
+        return None, "Verdict client unavailable or timed out"
+    if result.returncode == 4:
+        return {"status": "missing"}, None
+    if result.returncode:
+        reason = {1: "Verdict rejected the request or credentials",
+                  5: "Verdict origin unreachable or credentials unavailable"}
+        return None, reason.get(result.returncode, f"Verdict client exit {result.returncode}")
+    try:
+        state = json.loads(result.stdout)
+        if state.get("status") in ("open", "done", "closed"):
+            return state, None
+    except (ValueError, AttributeError):
+        pass
+    return None, "Verdict returned an invalid review state"
+
+
+def wake_text(job):
+    if job.get("timed_out"):
+        text = f"agent-wake: gave up waiting for {describe(job)}."
+    else:
+        text = message(job, job.get("detail"))
+    return f"{text} After handling this wake, run `agent-wake ack {job['id']}`."
+
+
+def send_saved(job):
+    text = wake_text(job)
+    if job["agent"] == "codex":
+        argv = ["codex", "queue", "--thread", job["agent_session"], "--message", text]
+        if job.get("resume"):
+            argv.append("--resume")
+        try:
+            result = subprocess.run(argv, env=job["env"], capture_output=True, text=True, timeout=25)
+        except OSError as error:
+            return "ready", f"Could not start Codex queue ({error.strerror})", None
+        except subprocess.TimeoutExpired:
+            return "uncertain", "Codex queue timed out after launch", None
+        if result.returncode:
+            return "uncertain", f"Codex queue exited {result.returncode} after launch", None
+        resume = ("warning" if result.stderr.strip() else "requested") if job.get("resume") else None
+        return "queued", None, resume
+    if job["mode"] == "pi-inbox":
+        path = job.get("pi_socket")
+        if not path:
+            return "ready", "Waiting for this Pi session to register an inbox", None
+        response = pi_request(path, job["agent_session"], id=job["id"], text=text)
+        if response in ("gone", "busy", "session-mismatch"):
+            return "ready", f"Pi inbox {response}", None
+        if response == "accepted":
+            return "queued", None, None
+        return "uncertain", "Pi inbox reply did not confirm acceptance", None
+    result = deliver(job, text, lambda _: None, attempts=1)
+    if result in ("pane-gone", "pane-changed"):
+        return "ready", result, None
+    if result == "delivered":
+        return "queued", None, None
+    if result == "blocked":
+        return "ready", "Agent is busy or blocked", None
+    return "uncertain", f"Delivery outcome: {result}", None
+
+
+def done_time(value):
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return value
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return stamp.timestamp() if stamp.tzinfo is not None else None
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def advance(path, now):
+    job = read_record(path)
+    if not job or job.get("phase") not in ("waiting", "ready") or job.get("next_check") is None:
+        return
+    if job["next_check"] > now:
+        return
+    verdict = job["trigger"] == "verdict"
+    if job["phase"] == "waiting":
+        changes = {"checked_at": now, "next_check": now + job["every"]}
+        expired = job.get("deadline") is not None and now >= job["deadline"]
+        if verdict:
+            state, error = verdict_state(job, follow=(not expired and job["mode"] != "resume-only"
+                                                      and bool(job.get("last_ok_at"))))
+            if state:
+                changes.update(last_ok_at=now, failures=0, error=None)
+                if state.get("task"):
+                    changes["task"] = state["task"]
+                if state["status"] in ("closed", "missing"):
+                    changes.update(phase=state["status"], next_check=None, finished_at=now)
+                if state["status"] == "done":
+                    changes.update(phase="ready", ready_at=now, done_at=done_time(state.get("done_at")))
+            elif error:
+                failures = job.get("failures", 0) + 1
+                delay = max(job["every"], min(900, 15 * 2 ** min(failures, 6)))
+                changes.update(error=error, failures=failures, next_check=now + delay)
+        elif not expired:
+            fired, detail = check(job)
+            changes.update(last_ok_at=now, error=None)
+            if fired:
+                changes.update(phase="ready", detail=detail, ready_at=now)
+        if expired and "phase" not in changes:
+            changes.update(phase="ready", timed_out=True, ready_at=now)
+        with store_lock():
+            if read_record(path) != job:
+                return
+            job.update(changes)
+            if job["phase"] == "ready":
+                job["next_check"] = None if job["mode"] == "resume-only" else now
+            write_record(path, job)
+    if job["phase"] != "ready" or job["mode"] == "resume-only":
+        return
+    with store_lock():
+        if read_record(path) != job:
+            return
+        job.update(phase="sending", sending_at=time.time(), next_check=None)
+        write_record(path, job)
+    phase, error, resume = send_saved(job)
+    finished = time.time()
+    with store_lock():
+        if read_record(path) != job:
+            return
+        job.update(phase=phase, error=error, resume_result=resume)
+        if phase == "ready":
+            retry = job.get("send_retries", 0) + 1
+            job["send_retries"] = retry
+            job["next_check"] = finished + min(900, 15 * 2 ** min(retry, 6))
+        elif phase == "queued":
+            job["queued_at"] = finished
+        else:
+            job["uncertain_at"] = finished
+        write_record(path, job)
+
+
+def recover_interrupted():
+    now = time.time()
+    with store_lock():
+        for path, job in saved_jobs():
+            if job.get("phase") == "sending":
+                job.update(phase="uncertain", uncertain_at=now,
+                           error="Worker stopped during delivery; verify the original conversation")
+                write_record(path, job)
+            elif (job.get("phase") == "waiting" and job["trigger"] == "verdict"
+                  and job.get("next_check", now) > now and not job.get("error")):
+                job.update(next_check=now, last_ok_at=None)
+                write_record(path, job)
+
+
+def worker_healthy():
+    heartbeat = read_record(STATE / "worker-heartbeat")
+    if not heartbeat or not 0 <= time.time() - heartbeat.get("at", 0) < 30:
+        return False
+    try:
+        os.kill(heartbeat["pid"], 0)
+        return True
+    except (OSError, KeyError, TypeError):
+        return False
+
+
+def worker(once=False):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("agent-wake worker already running for this state directory") from None
+        recover_interrupted()
+        last_heartbeat = 0
+        last_pruned = 0
+        running = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
+            while True:
+                now = time.time()
+                if now - last_heartbeat >= 5:
+                    write_record(STATE / "worker-heartbeat", {"at": now, "pid": os.getpid()})
+                    last_heartbeat = now
+                if now - last_pruned >= 3600:
+                    prune_history(now)
+                    last_pruned = now
+                for path, future in list(running.items()):
+                    if future.done():
+                        del running[path]
+                        try:
+                            future.result()
+                        except Exception as error:
+                            print(f"Wake {path.stem} failed a worker step ({type(error).__name__})",
+                                  file=sys.stderr, flush=True)
+                            mark_worker_error(path)
+                due = [(job["next_check"], path) for path, job in saved_jobs()
+                       if job.get("phase") in ("ready", "waiting")
+                       and job.get("next_check") is not None and job["next_check"] <= now
+                       and path not in running]
+                for _, path in sorted(due)[:12 - len(running)]:
+                    running[path] = executor.submit(advance, path, now)
+                if once:
+                    for future in running.values():
+                        future.result()
+                    return
+                time.sleep(1)
+
+
+def mark_worker_error(path):
+    with store_lock():
+        job = read_record(path)
+        if not job or job.get("phase") not in ("sending", "waiting", "ready"):
+            return
+        if job["phase"] == "sending":
+            job.update(phase="uncertain", uncertain_at=time.time(), next_check=None,
+                       error="Worker error during send; reconcile delivery")
+        else:
+            job.update(error="Worker could not check the job", next_check=time.time() + 60)
+        write_record(path, job)
+
+
+def prune_history(now):
+    with store_lock():
+        for path, job in saved_jobs():
+            if not job.get("phase"):
+                continue
+            finished = job.get("finished_at") or job.get("acknowledged_at") or job.get("queued_at")
+            if finished is not None and now - finished >= HISTORY_SECONDS:
+                path.unlink()
+
+
+def legacy_labels(timeout=4):
+    try:
+        result = subprocess.run(["/bin/launchctl", "list"], capture_output=True,
+                                text=True, timeout=timeout, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {fields[2]: fields[0] for line in result.stdout.splitlines()
+            if len(fields := line.split()) == 3}
+
+
+def status_rows(identity=None, doctor=False, label_timeout=4):
+    labels = legacy_labels(label_timeout)
+    rows = []
+    keys = ("id", "trigger", "agent", "agent_session", "phase", "armed", "checked_at", "last_ok_at",
+            "next_check", "deadline", "error", "task", "ready_at", "done_at", "queued_at",
+            "resume_result", "acknowledged_at", "uncertain_at", "finished_at", "mode")
+    for path, job in saved_jobs():
+        if identity and (job.get("agent"), job.get("agent_session")) != identity:
+            continue
+        row = {key: job.get(key) for key in keys}
+        row["target"] = target(job)
+        if row["queued_at"] is not None and row["done_at"] is not None:
+            row["done_to_queue_seconds"] = max(0, row["queued_at"] - row["done_at"])
+        if row["queued_at"] is not None and row["acknowledged_at"] is not None:
+            row["queue_to_ack_seconds"] = max(0, row["acknowledged_at"] - row["queued_at"])
+        if job["trigger"] == "verdict":
+            row["review"] = job["args"][0]
+        if not job.get("phase"):
+            pid = labels.get(label(path.stem)) if labels is not None else None
+            row["phase"] = ("legacy-running" if pid and pid != "-" else
+                            "legacy-inactive" if pid else "legacy-orphan" if labels is not None else
+                            "legacy-unknown")
+            if row["phase"] == "legacy-orphan" and row.get("review"):
+                row["recovery"] = f"agent-wake doctor --recover {path.stem} (preview only)"
+        rows.append(row)
+    if doctor:
+        for log in sorted(STATE.glob("*.log")):
+            if re.fullmatch(r"[0-9a-f]{8}", log.stem) and not log.with_suffix(".json").exists():
+                rows.append({"id": log.stem, "phase": "legacy-log", "log": str(log)})
+    return rows
+
+
+
+def verified_identity():
+    identity = agent_identity(os.environ)
+    if identity is None:
+        raise SystemExit("This command requires the calling agent's native conversation identity")
+    return identity
+
+
+def resume_context(identity):
+    rows = status_rows(identity, label_timeout=1)
+    waiting = sorted((row for row in rows if row.get("review") and row["phase"] == "waiting"),
+                     key=lambda row: row.get("checked_at") or 0, reverse=True)[:8]
+
+    def finished(row):
+        job = read_record(record_path(row["id"]))
+        if not job or (job.get("agent"), job.get("agent_session")) != identity:
+            return False
+        state, _ = verdict_state(job, show_timeout=2)
+        return state is not None and state["status"] == "done"
+
+    if waiting:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(waiting)) as executor:
+            for row, is_done in zip(waiting, executor.map(finished, waiting)):
+                if is_done:
+                    row["phase"] = "Done on Verdict"
+    lines = []
+    for row in rows:
+        state = row["phase"]
+        if state not in ("ready", "sending", "queued", "uncertain", "legacy-orphan", "Done on Verdict"):
+            continue
+        if row.get("review"):
+            lines.append(f"- Wake {row['id']} ({state}), Verdict review {row['review']}. "
+                         f"Run `verdict show {row['review']}` and check this conversation for an earlier "
+                         f"delivery or handling before applying Done feedback. Acknowledge handled wakes "
+                         f"with `agent-wake ack {row['id']}` (managed wakes only).")
+        elif state == "uncertain":
+            lines.append(f"- Wake {row['id']} has an uncertain delivery. Run `agent-wake status --mine`.")
+    return "Agent Wake recovered these records for this conversation:\n" + "\n".join(lines) if lines else ""
+
+
+def record_path(wake_id):
+    if not re.fullmatch(r"[0-9a-f]{8}", wake_id):
+        raise SystemExit("an exact wake ID is required")
+    return STATE / f"{wake_id}.json"
+
+
+def owned_record(path, identity):
+    job = read_record(path)
+    if not job or (job.get("agent"), job.get("agent_session")) != identity:
+        raise SystemExit("The wake does not belong to that exact conversation")
+    return job
+
+
+def acknowledge(wake_id):
+    path = record_path(wake_id)
+    identity = verified_identity()
+    original = owned_record(path, identity)
+    handled_review = False
+    if original.get("phase") == "waiting" and original["trigger"] == "verdict":
+        state, _ = verdict_state(original)
+        handled_review = bool(state and state["status"] in ("done", "closed"))
+    with store_lock():
+        job = owned_record(path, identity)
+        phase = job.get("phase")
+        if phase in ("acknowledged", "superseded"):
+            return
+        early_ack = handled_review and phase == "waiting" and job["env"] == original["env"]
+        if phase not in ("ready", "queued", "uncertain", "closed") and not early_ack:
+            raise SystemExit("This wake is not ready to acknowledge")
+        job.update(phase="acknowledged", acknowledged_at=time.time(), next_check=None)
+        write_record(path, job)
+    print(f"acknowledged {wake_id}")
+
+
+def transfer(wake_id, source):
+    path = record_path(wake_id)
+    new_identity = verified_identity()
+    with store_lock():
+        job = owned_record(path, source)
+        if source == new_identity or job.get("phase") not in ("waiting", "ready") or job.get("sending_at"):
+            raise SystemExit("Transfer requires a different conversation and a wake without an attempted send")
+        namespace = argparse.Namespace(trigger=job["trigger"], pane=None, herdr_session="default")
+        new_owner = destination(namespace)
+        if (new_owner["agent"], new_owner["agent_session"]) != new_identity:
+            raise SystemExit("Could not verify a native destination for this conversation")
+        new_owner["env"] = new_owner["env"] | verdict_route(job["env"])
+        candidate = job | new_owner
+        if any(same_wait(row, candidate) for _, row in saved_jobs()):
+            raise SystemExit("The destination already owns a wake for this review")
+        candidate.update(resume=False, next_check=time.time())
+        if candidate["mode"] == "resume-only" and candidate["phase"] == "ready":
+            candidate["next_check"] = None
+        write_record(path, candidate)
+    print(f"transferred {wake_id}: {target(candidate)}")
+
+
+def register_pi():
+    identity = verified_identity()
+    path = os.environ.get("AGENT_WAKE_PI_SOCKET")
+    if identity[0] != "pi" or not path or pi_request(path, identity[1]) != "ready":
+        raise SystemExit("Could not verify this Pi session's inbox")
+    with store_lock():
+        for record, job in saved_jobs():
+            if (job.get("agent"), job.get("agent_session")) == identity and job.get("mode") == "pi-inbox":
+                if job.get("phase") not in ("waiting", "ready"):
+                    continue
+                job.update(pi_socket=path, next_check=time.time())
+                write_record(record, job)
+
+
+def recover_legacy(wake_id, apply=False):
+    path = record_path(wake_id)
+    job = read_record(path)
+    if not job or job.get("phase") or job.get("trigger") != "verdict":
+        raise SystemExit("Recovery requires an orphaned legacy Verdict wake")
+    labels = legacy_labels()
+    if labels is None or label(wake_id) in labels:
+        raise SystemExit("The legacy launchd job is active or its status is unknown")
+    state, error = verdict_state(job)
+    if not state or state["status"] != "open":
+        detail = state["status"] if state else error
+        raise SystemExit(f"Review state is {detail}; inspect the original conversation, then use verdict show")
+    if not apply:
+        print(f"Would recover {wake_id}: {describe(job)} for {target(job)}")
+        return
+    if (job.get("agent"), job.get("agent_session")) != verified_identity():
+        raise SystemExit("Resume the exact original conversation before applying this recovery")
+    with store_lock():
+        labels = legacy_labels()
+        if read_record(path) != job or labels is None or label(wake_id) in labels:
+            raise SystemExit("The wake or legacy registration changed during recovery")
+        candidate = job | {"phase": "waiting", "mode": "pi-inbox" if job.get("pi_socket") else "native",
+                           "next_check": time.time(), "deadline": None, "task": state.get("task"),
+                           "every": 15, "resume": False}
+        if any(same_wait(row, candidate) for _, row in saved_jobs()):
+            raise SystemExit("This conversation already has a managed wake for the review")
+        write_record(path, candidate)
+    print(f"recovered {wake_id}: {target(candidate)}")
+
+
+def cancel_saved(wake_id):
+    path = record_path(wake_id)
+    with store_lock():
+        job = read_record(path)
+        if not job or not job.get("phase"):
+            return False
+        if job["phase"] == "sending":
+            raise SystemExit("A send is in progress; check status before cancelling")
+        job.update(phase="cancelled", next_check=None, finished_at=time.time())
+        write_record(path, job)
+    print(f"cancelled {wake_id}")
+    return True
+
+
+def show_status(mine=False, as_json=False, doctor=False):
+    identity = verified_identity() if mine else None
+    rows = status_rows(identity, doctor=doctor)
+    heartbeat = worker_healthy()
+    if as_json:
+        print(json.dumps({"worker": "running" if heartbeat else "unavailable", "wakes": rows}))
+        return
+    print(f"Worker: {'running' if heartbeat else 'no recent local heartbeat'}")
+    for row in rows:
+        if row["phase"] == "legacy-log":
+            print(f"{row['id']}  legacy-log  {row['log']}")
+            continue
+        event = f"verdict {row['review']}" if row.get("review") else row["trigger"]
+        timing = " ".join(f"{key}={datetime.fromtimestamp(row[key]).astimezone().isoformat(timespec='seconds')}"
+                          for key in ("checked_at", "next_check", "deadline") if row.get(key) is not None)
+        error = f"  {row['error']}" if row.get("error") else ""
+        recovery = f"  {row['recovery']}" if row.get("recovery") else ""
+        print(f"{row['id']}  {row['phase']}  {event}  {row['target']}  {timing}{error}{recovery}")
+
+
+def command(argv):
+    name, *args = argv
+    parser = argparse.ArgumentParser(prog=f"agent-wake {name}")
+    if name == "worker":
+        parser.add_argument("--once", action="store_true")
+        worker(parser.parse_args(args).once)
+    elif name in ("status", "list", "doctor"):
+        parser.add_argument("--mine", action="store_true")
+        parser.add_argument("--json", action="store_true")
+        if name == "doctor":
+            parser.add_argument("--recover", metavar="WAKE_ID")
+            parser.add_argument("--apply", action="store_true")
+        opts = parser.parse_args(args)
+        if name == "doctor" and opts.recover:
+            recover_legacy(opts.recover, apply=opts.apply)
+        else:
+            if getattr(opts, "apply", False):
+                parser.error("--apply requires --recover WAKE_ID")
+            show_status(opts.mine, opts.json, doctor=name == "doctor")
+    elif name == "ack":
+        parser.add_argument("id")
+        acknowledge(parser.parse_args(args).id)
+    elif name == "transfer":
+        parser.add_argument("id")
+        parser.add_argument("--from-agent", choices=("codex", "claude", "pi"), required=True)
+        parser.add_argument("--from-session", required=True)
+        opts = parser.parse_args(args)
+        transfer(opts.id, (opts.from_agent, opts.from_session))
+    elif name == "resume-context":
+        parser.parse_args(args)
+        context = resume_context(verified_identity())
+        if context:
+            print(context)
+    elif name == "register-pi":
+        parser.parse_args(args)
+        register_pi()
+    elif name == "publish-hook":
+        parser.parse_args(args)
+        review = os.environ.get("VERDICT_REVIEW_ID")
+        if not review:
+            parser.error("VERDICT_REVIEW_ID is required")
+        try:
+            main(["verdict", review])
+        except (SystemExit, OSError) as error:
+            raise SystemExit(f"Wake failed for review {review}: {error}. "
+                             f"From its conversation, run agent-wake verdict {review}.") from None
+
+
+def main(argv):
+    if argv[:1] == ["rex-hook"]:
+        return rex_hook(argv[1:])
+    if argv[:1] == ["run"]:
+        return run_job(argv[1])
+    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer",
+                            "resume-context", "register-pi", "publish-hook"):
+        return command(argv)
+    if argv[:1] == ["cancel"]:
+        parser = argparse.ArgumentParser(prog="agent-wake cancel")
+        parser.add_argument("id")
+        wake_id = parser.parse_args(argv[1:]).id
+        if not cancel_saved(wake_id):
+            cancel(wake_id)
+        return
+    if argv[:1] == ["watch-disk"]:
+        return arm_disk_watch(argv[1:])
+    if argv[:1] == ["rebind-verdict"]:
+        p = argparse.ArgumentParser(prog="agent-wake rebind-verdict")
+        p.add_argument("wake_id")
+        p.add_argument("review_id")
+        p.add_argument("old_origin")
+        p.add_argument("--source-quiescent", action="store_true", required=True)
+        p.add_argument("--recover-unregistered", action="store_true")
+        opts = p.parse_args(argv[1:])
+        return rebind_verdict(opts.wake_id, opts.review_id, opts.old_origin, opts.recover_unregistered)
+    p = argparse.ArgumentParser(prog="agent-wake", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("trigger", choices=(*TRIGGERS, *trigger_aliases()))
+    p.add_argument("args", nargs="*")
+    p.add_argument("--say", help="message to send instead of the default")
+    p.add_argument("--every", type=float, help="seconds between checks")
+    p.add_argument("--for", dest="hours", type=float, help="hours before giving up")
+    p.add_argument("--resume", action="store_true", help="ask Codex to resume the exact thread after queueing")
+    p.add_argument("--pane", help="Herdr pane to wake (default: this session's)")
+    p.add_argument("--herdr-session", default="default")
+    opts = p.parse_args(argv)
+    for value in (opts.every, opts.hours):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            p.error("interval and timeout must be finite and positive")
+    arm(opts)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
