@@ -721,69 +721,8 @@ def rex_pending_session():
     return result["session_id"]
 
 
-def rex_front_session(host, source, destination=""):
-    # Rex app IDs include the connection UUID before the server session ID.
-    script = """
-    on run argv
-        if application "Rex" is not running then return false
-        tell application "Rex"
-            if not frontmost then return false
-            set currentID to id of current session
-            set suffix to "/" & (item 1 of argv)
-            if currentID does not end with suffix then return false
-            if (count of argv) > 1 then
-                set targetID to (text 1 thru (-(length of suffix)) of currentID) & (item 2 of argv)
-                set targetSession to session id targetID
-                if not frontmost or (id of current session) is not currentID then return false
-                show targetSession
-                -- Rex restores the session’s remembered tab after showing it.
-                delay 0.15
-                return frontmost and (id of current session) is targetID
-            end if
-            return true
-        end tell
-    end run
-    """
-    ids = [source, destination] if destination else [source]
-    if not all(re.fullmatch(r"session:[0-9a-f-]{36}", value) for value in ids):
-        return False
-    cmd = ["/usr/bin/osascript", "-", *ids]
-    if host != "local":
-        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=1", "--", host, *cmd]
-    result = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=2)
-    return result.returncode == 0 and result.stdout.strip() == "true"
-
-
-def rex_transfer(window, source, destination):
-    host = os.environ.get("AGENT_WAKE_REX_FOLLOW_HOST")
-
-    def view(session):
-        return rex_json("window", "ls", "-s", session, "--json")
-
-    follow = False
-    if host:
-        try:
-            if view(source)["active_window_id"] == window and rex_front_session(host, source):
-                previous = view(destination).get("active_window_id")
-                follow = view(source)["active_window_id"] == window
-        except (OSError, subprocess.SubprocessError, KeyError, ValueError):
-            pass  # An unavailable viewer must never prevent the transfer.
-    moved = rex_json("api", "call", "-s", source, "session.transfer_window", json.dumps({
-        "window_id": window, "to_session_id": destination, "focus": follow,
-    }))
-    if follow:
-        try:
-            if (view(source)["revision"] == moved["revision"]
-                    and view(destination)["active_window_id"] == window
-                    and rex_front_session(host, source, destination)
-                    and previous and view(destination)["active_window_id"] == previous):
-                rex_json("focus", "-s", destination, window)
-        except (OSError, subprocess.SubprocessError, KeyError, ValueError):
-            pass  # The move succeeded. Never retry a delayed focus change.
-
-
 def rex_wait_lifecycle(action, identity, block):
-    """Move the calling agent's own live, single-pane tab while preserving the viewer’s selection."""
+    """Move the calling agent's own live, single-pane tab without changing focus."""
     if not rex_hook_owns_block(block, identity[0]):
         return
     with rex_move_lock() as directory:
@@ -822,7 +761,7 @@ def rex_wait_lifecycle(action, identity, block):
         else:
             return
         if current != destination:
-            rex_transfer(window, current, destination)
+            rex_json("window", "move", window, "-s", current, "--to", destination)
         if not pending_wake:
             path.unlink()
 
