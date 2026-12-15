@@ -736,6 +736,9 @@ def rex_front_session(host, source, destination=""):
                 set targetSession to session id targetID
                 if not frontmost or (id of current session) is not currentID then return false
                 show targetSession
+                -- Rex restores the session’s remembered tab after showing it.
+                delay 0.15
+                return frontmost and (id of current session) is targetID
             end if
             return true
         end tell
@@ -760,9 +763,9 @@ def rex_transfer(window, source, destination):
     follow = False
     if host:
         try:
-            follow = (view(source)["active_window_id"] == window
-                      and rex_front_session(host, source)
-                      and view(source)["active_window_id"] == window)
+            if view(source)["active_window_id"] == window and rex_front_session(host, source):
+                previous = view(destination).get("active_window_id")
+                follow = view(source)["active_window_id"] == window
         except (OSError, subprocess.SubprocessError, KeyError, ValueError):
             pass  # An unavailable viewer must never prevent the transfer.
     moved = rex_json("api", "call", "-s", source, "session.transfer_window", json.dumps({
@@ -771,8 +774,10 @@ def rex_transfer(window, source, destination):
     if follow:
         try:
             if (view(source)["revision"] == moved["revision"]
-                    and view(destination)["active_window_id"] == window):
-                rex_front_session(host, source, destination)
+                    and view(destination)["active_window_id"] == window
+                    and rex_front_session(host, source, destination)
+                    and previous and view(destination)["active_window_id"] == previous):
+                rex_json("focus", "-s", destination, window)
         except (OSError, subprocess.SubprocessError, KeyError, ValueError):
             pass  # The move succeeded. Never retry a delayed focus change.
 

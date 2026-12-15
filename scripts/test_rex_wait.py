@@ -41,6 +41,12 @@ class RexWaitTests(Base):
                 return {"blocks": [{"block_id": pane, "window_id": self.window} for pane in panes]}
             case ("ls", "--json"):
                 return {"sessions": [{"session_id": self.pending, "label": "Agent Wake Pending"}]}
+            case ("focus", "-s", destination, window):
+                self.assertEqual(destination, self.current)
+                self.active = window
+                return {}
+            case ("window", "ls", "-s", session, "--json") if session != self.current:
+                return {"active_window_id": "remembered", "revision": self.revision}
             case ("window", "ls", "-s", _, "--json"):
                 return {"active_window_id": self.active, "revision": self.revision}
             case ("api", "call", "-s", source, "session.transfer_window", payload):
@@ -121,3 +127,22 @@ class RexWaitTests(Base):
         self.lifecycle("stop")
         self.assertFalse(self.focus)
         self.assertEqual(self.current, self.pending)
+
+    def test_rex_restores_its_previous_selection_on_show(self):
+        def show(host, source, destination=None):
+            if destination:
+                self.active = "remembered"
+            return True
+        self.app.side_effect = show
+        for action in ("stop", "start"):
+            self.lifecycle(action)
+            self.assertEqual(self.active, self.window)
+
+    def test_new_selection_after_show_wins(self):
+        def switch(host, source, destination=None):
+            if destination:
+                self.active = "different"
+            return True
+        self.app.side_effect = switch
+        self.lifecycle("stop")
+        self.assertEqual(self.active, "different")
