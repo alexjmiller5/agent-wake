@@ -1,3 +1,5 @@
+import json
+import os
 from unittest.mock import patch
 
 from test_agent_wake import Base, aw
@@ -16,6 +18,10 @@ class RexWaitTests(Base):
         self.state.mkdir()
         self.current = self.origin
         self.moves = []
+        self.active = self.window
+        self.revision = 10
+        self.enterContext(patch.dict(os.environ, AGENT_WAKE_REX_FOLLOW_HOST="local"))
+        self.app = self.enterContext(patch.object(aw, "rex_front_session", return_value=True))
         self.single_pane = True
         self.phase = "waiting"
         self.enterContext(patch.object(aw, "STATE", self.state))
@@ -35,11 +41,17 @@ class RexWaitTests(Base):
                 return {"blocks": [{"block_id": pane, "window_id": self.window} for pane in panes]}
             case ("ls", "--json"):
                 return {"sessions": [{"session_id": self.pending, "label": "Agent Wake Pending"}]}
-            case ("window", "move", _, "-s", source, "--to", destination):
+            case ("window", "ls", "-s", _, "--json"):
+                return {"active_window_id": self.active, "revision": self.revision}
+            case ("api", "call", "-s", source, "session.transfer_window", payload):
+                data = json.loads(payload)
+                self.assertEqual(data["window_id"], self.window)
+                destination = data["to_session_id"]
+                self.focus = data["focus"]
                 self.assertEqual(self.current, source)
                 self.moves.append((source, destination))
                 self.current = destination
-                return {}
+                return {"revision": 10}
             case _:
                 self.fail(f"Unexpected Rex call {args}")
 
@@ -71,3 +83,41 @@ class RexWaitTests(Base):
         self.current = "session:manual"
         self.lifecycle("start")
         self.assertEqual(self.moves, [(self.origin, self.pending)])
+
+    def test_follow_in_both_directions(self):
+        for action, source, target in [("stop", self.origin, self.pending), ("start", self.pending, self.origin)]:
+            self.lifecycle(action)
+            self.assertTrue(self.focus)
+            self.app.assert_called_with("local", source, target)
+
+    def test_background_tab_never_contacts_app(self):
+        self.active = "another"
+        self.lifecycle("stop")
+        self.assertFalse(self.focus)
+        self.app.assert_not_called()
+
+    def test_background_session_moves_quietly(self):
+        self.app.return_value = False
+        self.lifecycle("stop")
+        self.assertFalse(self.focus)
+        self.app.assert_called_once_with("local", self.origin)
+
+    def test_switch_during_probe_cancels_follow(self):
+        def switch(*args):
+            self.active = "another"
+            return True
+        self.app.side_effect = switch
+        self.lifecycle("stop")
+        self.assertFalse(self.focus)
+        self.assertEqual(self.app.call_count, 1)
+
+    def test_source_changed_after_transfer(self):
+        self.revision = 11
+        self.lifecycle("stop")
+        self.app.assert_called_once_with("local", self.origin)
+
+    def test_unreachable_app_does_not_block_move(self):
+        self.app.side_effect = OSError()
+        self.lifecycle("stop")
+        self.assertFalse(self.focus)
+        self.assertEqual(self.current, self.pending)

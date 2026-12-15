@@ -24,7 +24,11 @@ Install Agent Wake in the agent's `PATH` and register the commands below as nati
 | Claude | `agent-wake rex-hook claude start` on `UserPromptSubmit` | `agent-wake rex-hook claude stop` on `Stop` |
 | Pi | `agent-wake rex-hook pi start` on `agent_start` | `agent-wake rex-hook pi stop` when a turn settles idle |
 
-At the end of a turn with a pending wake, Agent Wake moves the agent's single-pane Rex tab to **Agent Wake Pending**. When another turn starts, it returns the live tab to the original session without selecting it. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_SESSION` for a different pending session name.
+At the end of a turn with a pending wake, Agent Wake moves the agent's single-pane Rex tab to **Agent Wake Pending**. When another turn starts, it returns the live tab to the original session. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_SESSION` for a different pending session name.
+
+Set `AGENT_WAKE_REX_FOLLOW_HOST` to `local` for a local Rex.app or to the SSH alias of the Mac displaying Rex. Leave it unset for background transfers. The viewer needs Apple Events access to Rex from the calling shell and, for SSH, noninteractive login. To check or renew access, run `osascript -e 'tell application "Rex" to get id of current session'` from that same connection with Rex open and approve the macOS Automation prompt. Rex Remote Control can remain off.
+
+Agent Wake follows the selected tab in either direction only when Rex is frontmost and showing its source session. A change in selection, unavailable viewer or failed check suppresses the follow. The transfer and app selection are separate operations, so the previous session may appear briefly. Manual transfers are outside these hooks.
 
 ## Integration settings
 
