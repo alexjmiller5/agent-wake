@@ -714,12 +714,11 @@ def rex_move_lock():
         yield directory
 
 
-def rex_pending_session():
-    name = os.environ.get("AGENT_WAKE_REX_SESSION", "Agent Wake Pending")
-    matches = [row["session_id"] for row in rex_json("ls", "--json")["sessions"] if row["label"] == name]
+def rex_pending_session(name, rex):
+    matches = [row["session_id"] for row in rex("ls", "--json")["sessions"] if row["label"] == name]
     if matches:
         return matches[0] if len(matches) == 1 else None
-    result = rex_json("api", "call", "session.create", json.dumps({"label": name}))
+    result = rex("api", "call", "session.create", json.dumps({"label": name}))
     return result["session_id"]
 
 
@@ -732,11 +731,10 @@ def rex_wait_lifecycle(action, identity, block, env=None):
             return
         if not parked and action in ("start", "close"):
             return
-        waiting = any(
-            (job.get("agent"), job.get("agent_session")) == identity and job.get("phase") == "waiting"
-            for _, job in saved_jobs()
-        )
-        if waiting and parked:
+        waiting = {canonical_trigger(job["trigger"]) for _, job in saved_jobs()
+                   if (job.get("agent"), job.get("agent_session")) == identity and job.get("phase") == "waiting"}
+        review = "verdict" in waiting
+        if waiting and parked and parked.get("review", False) == review:
             if not parked.get("pid") and action != "close":
                 pid = rex_hook_pid(block, identity[0])
                 if pid:
@@ -749,6 +747,7 @@ def rex_wait_lifecycle(action, identity, block, env=None):
             return rex_json(*args, env=env)
 
         if action == "close":
+            pid = parked.get("pid")
             foreground = rex("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
             if not parked.get("pid") or foreground.get("pid") != parked["pid"]:
                 return
@@ -767,11 +766,14 @@ def rex_wait_lifecycle(action, identity, block, env=None):
         if [pane["block_id"] for pane in panes if pane.get("window_id") == window] != [block]:
             return
         if waiting:
-            destination = rex_pending_session()
+            settings = env or os.environ
+            name = (settings.get("AGENT_WAKE_REX_VERDICT_SESSION", "Verdict Review Pending") if review
+                    else settings.get("AGENT_WAKE_REX_SESSION", "Agent Wake Pending"))
+            destination = rex_pending_session(name, rex)
             if not destination or destination == current:
                 return
-            write_record(path, {"owner": list(identity), "window": window, "origin": current,
-                                "pending": destination, "pid": pid})
+            write_record(path, {"owner": list(identity), "window": window, "origin": parked["origin"] if parked else current,
+                                "pending": destination, "pid": pid, "review": review})
         else:
             destination = parked["origin"]
         try:
@@ -779,7 +781,10 @@ def rex_wait_lifecycle(action, identity, block, env=None):
         except (OSError, subprocess.SubprocessError):
             # A timeout can follow a successful move. Check before allowing a retry.
             if waiting and rex("block", "inspect", block, "-s", block, "--json")["session_id"] == current:
-                path.unlink()
+                if parked:
+                    write_record(path, parked)
+                else:
+                    path.unlink()
             raise
         if not waiting:
             path.unlink()
@@ -1031,9 +1036,12 @@ def advance(path, now):
 
 
 def recover_interrupted():
+    waiting = {}
     now = time.time()
     with store_lock():
         for path, job in saved_jobs():
+            if job.get("phase") == "waiting":
+                waiting[(job.get("agent"), job.get("agent_session"))] = job
             if job.get("phase") == "sending":
                 job.update(phase="uncertain", uncertain_at=now,
                            error="Worker stopped during delivery; verify the original conversation")
@@ -1042,6 +1050,8 @@ def recover_interrupted():
                   and job.get("next_check", now) > now and not job.get("error")):
                 job.update(next_check=now, last_ok_at=None)
                 write_record(path, job)
+    for job in waiting.values():
+        rex_wake_changed(job, "close")
 
 
 def worker_healthy():

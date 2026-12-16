@@ -11,6 +11,7 @@ class RexWaitTests(Base):
     window = "window:22222222-2222-2222-2222-222222222222"
     origin = "session:33333333-3333-3333-3333-333333333333"
     pending = "session:44444444-4444-4444-4444-444444444444"
+    review = "session:66666666-6666-6666-6666-666666666666"
     identity = ("codex", "55555555-5555-5555-5555-555555555555")
 
     def setUp(self):
@@ -40,7 +41,8 @@ class RexWaitTests(Base):
                 panes = [self.block] if self.single_pane else [self.block, "block:other"]
                 return {"blocks": [{"block_id": pane, "window_id": self.window} for pane in panes]}
             case ("ls", "--json"):
-                return {"sessions": [{"session_id": self.pending, "label": "Agent Wake Pending"}]}
+                return {"sessions": [{"session_id": self.pending, "label": "Agent Wake Pending"},
+                                     {"session_id": self.review, "label": "Verdict Review Pending"}]}
             case ("window", "move", _, "-s", source, "--to", destination):
                 if getattr(self, "fail_move", False):
                     raise OSError("Rex unavailable")
@@ -62,7 +64,7 @@ class RexWaitTests(Base):
             "VERDICT_URL": "https://verdict.example.test",
         }, clear=True))
         aw.main(["publish-hook"])
-        self.assertEqual(self.current, self.pending)
+        self.assertEqual(self.current, self.review)
         for action, event in [("stop", "Stop"), ("start", "UserPromptSubmit"), ("stop", "Stop")]:
             payload = {"hook_event_name": event, "session_id": self.identity[1]}
             with patch("sys.stdin", io.StringIO(json.dumps(payload))):
@@ -73,7 +75,7 @@ class RexWaitTests(Base):
              patch.object(aw, "send_saved", return_value=("queued", None, None)):
             aw.advance(path, job["next_check"])
         aw.main(["ack", job["id"]])
-        self.assertEqual(self.moves, [(self.origin, self.pending), (self.pending, self.origin)])
+        self.assertEqual(self.moves, [(self.origin, self.review), (self.review, self.origin)])
 
     def test_failed_park_retries_at_stop(self):
         self.fail_move = True
@@ -90,11 +92,11 @@ class RexWaitTests(Base):
         for _ in range(2):
             self.lifecycle("start")
             self.lifecycle("stop")
-        self.assertEqual(self.moves, [(self.origin, self.pending)])
+        self.assertEqual(self.moves, [(self.origin, self.review)])
         aw.write_record(job, aw.read_record(job) | {"phase": "closed"})
         self.lifecycle("start")
         self.lifecycle("stop")
-        self.assertEqual(self.moves, [(self.origin, self.pending), (self.pending, self.origin)])
+        self.assertEqual(self.moves, [(self.origin, self.review), (self.review, self.origin)])
 
     def test_last_cancellation_returns_tab_without_a_prompt(self):
         job = aw.read_record(self.state / "abcd1234.json")
@@ -141,3 +143,40 @@ class RexWaitTests(Base):
         self.lifecycle("stop")
         aw.cancel_saved("abcd1234")
         self.assertEqual(self.moves, [(self.origin, self.pending)])
+
+    def test_review_takes_priority_then_restores_remaining_wait_and_origin(self):
+        self.lifecycle("arm")
+        job = aw.read_record(self.state / "abcd1234.json")
+        for key in ("abcd5678", "abcd9012"):
+            aw.write_record(self.state / f"{key}.json", job | {"id": key, "trigger": "verdict"})
+            self.lifecycle("arm")
+        aw.cancel_saved("abcd5678")
+        self.assertEqual(self.current, self.review)
+        aw.cancel_saved("abcd9012")
+        self.assertEqual(self.current, self.pending)
+        aw.cancel_saved("abcd1234")
+        self.assertEqual(self.moves, [(self.origin, self.pending), (self.pending, self.review),
+                                      (self.review, self.pending), (self.pending, self.origin)])
+
+    def test_failed_switch_keeps_original_return_session(self):
+        self.lifecycle("arm")
+        path = self.state / "abcd1234.json"
+        aw.write_record(path, aw.read_record(path) | {"trigger": "verdict"})
+        self.fail_move = True
+        with self.assertRaises(OSError):
+            self.lifecycle("arm")
+        self.fail_move = False
+        self.lifecycle("stop")
+        self.assertEqual(self.current, self.review)
+        aw.cancel_saved("abcd1234")
+        self.assertEqual(self.current, self.origin)
+
+    def test_worker_start_routes_existing_review_without_a_prompt(self):
+        self.lifecycle("arm")
+        path = self.state / "abcd1234.json"
+        aw.write_record(path, aw.read_record(path) | {"trigger": "verdict", "next_check": 0})
+        self.verify.return_value = False
+        aw.recover_interrupted()
+        self.assertEqual(self.current, self.review)
+        aw.cancel_saved("abcd1234")
+        self.assertEqual(self.current, self.origin)
