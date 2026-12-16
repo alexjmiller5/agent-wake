@@ -722,7 +722,31 @@ def rex_pending_session(name, rex):
     return result["session_id"]
 
 
-def rex_wait_lifecycle(action, identity, block, env=None):
+def remote_codex_tab(identity):
+    # App-server tools and hooks are not children of the attached Rex client.
+    agent, thread = identity
+    if agent != "codex" or not re.fullmatch(r"[0-9a-f-]{36}", thread):
+        return None
+    table = subprocess.check_output(["/bin/ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args="],
+                                    text=True, errors="replace", timeout=2)
+    pattern = rf"^\s*(\d+) (?:\S*/)?codex --remote unix://\S+ resume {re.escape(thread)}$"
+    matches = re.findall(pattern, table, re.MULTILINE)
+    if len(matches) != 1:
+        return None
+    pid = int(matches[0])
+    blocks = subprocess.check_output(["rex", "--autostart=false", "--timeout=2s", "block", "ls",
+                                      "-A", "-q", "--short=false"], text=True, timeout=3)
+    for block in blocks.splitlines():
+        try:
+            fg = rex_json("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
+        except (ValueError, subprocess.SubprocessError):
+            continue
+        if fg.get("pid") == pid and fg.get("name") == "codex" and fg.get("user_id") == os.getuid():
+            return block, pid
+    return None
+
+
+def rex_wait_lifecycle(action, identity, block, env=None, *, remote_pid=None):
     """Only a verified agent can park a tab. Its worker can return that same process."""
     with rex_move_lock() as directory:
         path = directory / f"{block}.json"
@@ -746,10 +770,10 @@ def rex_wait_lifecycle(action, identity, block, env=None):
         def rex(*args):
             return rex_json(*args, env=env)
 
-        if action == "close":
-            pid = parked.get("pid")
+        if action == "close" or remote_pid:
+            pid = remote_pid or parked.get("pid")
             foreground = rex("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
-            if not parked.get("pid") or foreground.get("pid") != parked["pid"]:
+            if not pid or foreground.get("pid") != pid:
                 return
         else:
             pid = rex_hook_pid(block, identity[0])
@@ -799,6 +823,10 @@ def rex_wake_changed(job, action):
             block = os.environ.get("REX_BLOCK", "")
             if re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", block):
                 rex_wait_lifecycle(action, identity, block)
+            else:
+                remote = remote_codex_tab(identity)
+                if remote:
+                    rex_wait_lifecycle(action, identity, remote[0], remote_pid=remote[1])
             return
         for path in (STATE / "rex").glob("block:*.json"):
             if (read_record(path) or {}).get("owner") == list(identity):
@@ -812,9 +840,6 @@ def rex_hook(argv):
     parser.add_argument("agent", choices=("codex", "claude", "pi"))
     parser.add_argument("action", choices=("start", "stop"))
     opts = parser.parse_args(argv)
-    block = os.environ.get("REX_BLOCK", "")
-    if not re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", block):
-        return
     try:
         if opts.agent == "pi":
             session = os.environ.get("PI_SESSION_FILE")
@@ -825,7 +850,15 @@ def rex_hook(argv):
                 return
             session = event["session_id"]
         if isinstance(session, str) and session:
-            rex_wait_lifecycle(opts.action, (opts.agent, session), block)
+            identity = (opts.agent, session)
+            block = os.environ.get("REX_BLOCK", "")
+            if re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", block):
+                rex_wait_lifecycle(opts.action, identity, block)
+            elif opts.agent == "codex" and opts.action == "stop" and any(
+                job.get("phase") == "waiting" and (job.get("agent"), job.get("agent_session")) == identity
+                for _, job in saved_jobs()
+            ):
+                rex_wake_changed({"agent": opts.agent, "agent_session": session}, "arm")
     except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
         print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
 

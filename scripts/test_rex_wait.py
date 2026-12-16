@@ -34,7 +34,7 @@ class RexWaitTests(Base):
     def rex(self, *args, env=None):
         match args:
             case ("block", "call", "-s", self.block, "-b", self.block, "process"):
-                return {"foreground": {"pid": self.pid}}
+                return {"foreground": {"pid": self.pid, "user_id": os.getuid(), "name": "codex"}}
             case ("block", "inspect", _, "-s", _, "--json"):
                 return {"session_id": self.current, "block": {"window_id": self.window}}
             case ("block", "ls", "-s", _, "--json"):
@@ -180,3 +180,32 @@ class RexWaitTests(Base):
         self.assertEqual(self.current, self.review)
         aw.cancel_saved("abcd1234")
         self.assertEqual(self.current, self.origin)
+
+    def test_remote_codex_without_inherited_block(self):
+        job = aw.read_record(self.state / "abcd1234.json")
+        command = f"123 /bin/codex --remote unix:///tmp/test.sock resume {self.identity[1]}\n"
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch.object(aw.subprocess, "check_output", side_effect=[command, self.block + "\n"]):
+            aw.rex_wake_changed(job, "arm")
+        self.assertEqual(self.current, self.pending)
+        aw.cancel_saved("abcd1234")
+        self.assertEqual(self.current, self.origin)
+
+    def test_remote_ambiguous_or_replaced_client_stays_put(self):
+        job = aw.read_record(self.state / "abcd1234.json")
+        command = f"/bin/codex --remote unix:///tmp/test.sock resume {self.identity[1]}\n"
+        with patch.dict(os.environ, self.env, clear=True):
+            for rows in ["124 " + command, "123 " + command + "124 " + command,
+                         "123 " + command.rstrip() + "0\n"]:
+                with patch.object(aw.subprocess, "check_output", side_effect=[rows, self.block + "\n"]):
+                    aw.rex_wake_changed(job, "arm")
+                self.assertEqual(self.moves, [])
+
+    def test_remote_stop_retries_missed_arm(self):
+        command = f"123 /bin/codex --remote unix:///tmp/test.sock resume {self.identity[1]}\n"
+        event = {"hook_event_name": "Stop", "session_id": self.identity[1]}
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch("sys.stdin", io.StringIO(json.dumps(event))), \
+             patch.object(aw.subprocess, "check_output", side_effect=[command, self.block + "\n"]):
+            aw.main(["rex-hook", "codex", "stop"])
+        self.assertEqual(self.current, self.pending)
