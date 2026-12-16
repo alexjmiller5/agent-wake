@@ -24,7 +24,7 @@ Install Agent Wake in the agent's `PATH` and register the commands below as nati
 | Claude | `agent-wake rex-hook claude start` on `UserPromptSubmit` | `agent-wake rex-hook claude stop` on `Stop` |
 | Pi | `agent-wake rex-hook pi start` on `agent_start` | `agent-wake rex-hook pi stop` when a turn settles idle |
 
-At the end of a turn with a pending wake, Agent Wake moves the agent's single-pane Rex tab to **Agent Wake Pending**. When another turn starts, it returns the live tab to the original session without selecting it. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_SESSION` for a different pending session name.
+The first waiting wake moves the agent's single-pane Rex tab to **Agent Wake Pending**. Messages leave it there. When the last wait fires, closes, or is cancelled, the tab returns to its original session without taking focus. Turn hooks retry missed moves. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_SESSION` for a different pending session name.
 
 ## Integration settings
 

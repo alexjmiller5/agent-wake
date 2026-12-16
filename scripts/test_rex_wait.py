@@ -1,3 +1,6 @@
+import io
+import json
+import os
 from unittest.mock import patch
 
 from test_agent_wake import Base, aw
@@ -16,18 +19,21 @@ class RexWaitTests(Base):
         self.state.mkdir()
         self.current = self.origin
         self.moves = []
+        self.pid = 123
         self.single_pane = True
         self.phase = "waiting"
         self.enterContext(patch.object(aw, "STATE", self.state))
-        self.verify = self.enterContext(patch.object(aw, "rex_hook_owns_block", return_value=True))
+        self.verify = self.enterContext(patch.object(aw, "rex_hook_pid", return_value=123))
         self.enterContext(patch.object(aw, "rex_json", side_effect=self.rex))
-        aw.write_record(self.state / "test-wake.json", {
-            "id": "test-wake", "trigger": "cmd", "agent": self.identity[0],
+        aw.write_record(self.state / "abcd1234.json", {
+            "id": "abcd1234", "trigger": "cmd", "agent": self.identity[0],
             "agent_session": self.identity[1], "phase": self.phase,
         })
 
-    def rex(self, *args):
+    def rex(self, *args, env=None):
         match args:
+            case ("block", "call", "-s", self.block, "-b", self.block, "process"):
+                return {"foreground": {"pid": self.pid}}
             case ("block", "inspect", _, "-s", _, "--json"):
                 return {"session_id": self.current, "block": {"window_id": self.window}}
             case ("block", "ls", "-s", _, "--json"):
@@ -36,6 +42,8 @@ class RexWaitTests(Base):
             case ("ls", "--json"):
                 return {"sessions": [{"session_id": self.pending, "label": "Agent Wake Pending"}]}
             case ("window", "move", _, "-s", source, "--to", destination):
+                if getattr(self, "fail_move", False):
+                    raise OSError("Rex unavailable")
                 self.assertEqual(self.current, source)
                 self.moves.append((source, destination))
                 self.current = destination
@@ -46,12 +54,72 @@ class RexWaitTests(Base):
     def lifecycle(self, action):
         aw.rex_wait_lifecycle(action, self.identity, self.block)
 
-    def test_stop_parks_once_and_next_turn_restores_live_window(self):
-        self.lifecycle("stop")
-        self.lifecycle("stop")
-        self.lifecycle("start")
-        self.lifecycle("start")
+    def test_publish_messages_and_done_move_exactly_twice(self):
+        (self.state / "abcd1234.json").unlink()
+        self.enterContext(patch.dict(os.environ, self.env | {
+            "AGENT_SHELL": "codex", "CODEX_THREAD_ID": self.identity[1],
+            "REX_BLOCK": self.block, "VERDICT_REVIEW_ID": "review-42",
+            "VERDICT_URL": "https://verdict.example.test",
+        }, clear=True))
+        aw.main(["publish-hook"])
+        self.assertEqual(self.current, self.pending)
+        for action, event in [("stop", "Stop"), ("start", "UserPromptSubmit"), ("stop", "Stop")]:
+            payload = {"hook_event_name": event, "session_id": self.identity[1]}
+            with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                aw.main(["rex-hook", "codex", action])
+        self.assertEqual(len(self.moves), 1)
+        path, job = next(aw.saved_jobs())
+        with patch.object(aw, "verdict_state", return_value=({"status": "done"}, None)), \
+             patch.object(aw, "send_saved", return_value=("queued", None, None)):
+            aw.advance(path, job["next_check"])
+        aw.main(["ack", job["id"]])
         self.assertEqual(self.moves, [(self.origin, self.pending), (self.pending, self.origin)])
+
+    def test_failed_park_retries_at_stop(self):
+        self.fail_move = True
+        with self.assertRaises(OSError):
+            self.lifecycle("arm")
+        self.fail_move = False
+        self.lifecycle("stop")
+        self.assertEqual(self.current, self.pending)
+
+    def test_messages_during_review_do_not_move_tab(self):
+        job = self.state / "abcd1234.json"
+        aw.write_record(job, aw.read_record(job) | {"trigger": "verdict"})
+        self.lifecycle("stop")
+        for _ in range(2):
+            self.lifecycle("start")
+            self.lifecycle("stop")
+        self.assertEqual(self.moves, [(self.origin, self.pending)])
+        aw.write_record(job, aw.read_record(job) | {"phase": "closed"})
+        self.lifecycle("start")
+        self.lifecycle("stop")
+        self.assertEqual(self.moves, [(self.origin, self.pending), (self.pending, self.origin)])
+
+    def test_last_cancellation_returns_tab_without_a_prompt(self):
+        job = aw.read_record(self.state / "abcd1234.json")
+        aw.write_record(self.state / "abcd5678.json", job | {"id": "abcd5678"})
+        self.lifecycle("stop")
+        aw.cancel_saved("abcd1234")
+        self.assertEqual(self.moves, [(self.origin, self.pending)])
+        aw.cancel_saved("abcd5678")
+        self.assertEqual(self.moves, [(self.origin, self.pending), (self.pending, self.origin)])
+
+    def test_closed_review_returns_idle_tab(self):
+        path = self.state / "abcd1234.json"
+        aw.write_record(path, aw.read_record(path) | {
+            "trigger": "verdict", "next_check": 0, "every": 15, "mode": "native",
+        })
+        self.lifecycle("stop")
+        with patch.object(aw, "verdict_state", return_value=({"status": "closed"}, None)):
+            aw.advance(path, 1)
+        self.assertEqual(self.current, self.origin)
+
+    def test_replaced_process_never_moves(self):
+        self.lifecycle("stop")
+        self.pid = 456
+        aw.cancel_saved("abcd1234")
+        self.assertEqual(self.current, self.pending)
 
     def test_stop_ignores_wakes_owned_by_another_conversation(self):
         self.identity = ("codex", "other")
@@ -70,4 +138,6 @@ class RexWaitTests(Base):
         self.lifecycle("stop")
         self.current = "session:manual"
         self.lifecycle("start")
+        self.lifecycle("stop")
+        aw.cancel_saved("abcd1234")
         self.assertEqual(self.moves, [(self.origin, self.pending)])
