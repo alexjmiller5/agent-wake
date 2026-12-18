@@ -39,3 +39,7 @@ For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact 
 - `AGENT_WAKE_HERDR_SESSION_COMMAND` and `AGENT_WAKE_REX_OWNER_COMMAND` accept JSON argument arrays for existing Herdr session lookup and Rex disk-watch ownership adapters.
 
 Run `just test` for the Python suite.
+
+## Rex session tooling
+
+The package also installs `rex-tab-title` (name an exact Rex tab), `rex-close` (prove ownership and close the conversation's own Rex block), and two agent hooks: `agent-wake-rex-session-start <claude|codex>` for SessionStart and `agent-wake-rex-title-stop [prompt]` for Claude's Stop and UserPromptSubmit. The Home Manager module sources the zsh tab titler unless `enableZshIntegration = false`. Pi users load `share/agent-wake/pi/agent-wake.ts` as an extension.

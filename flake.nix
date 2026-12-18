@@ -13,10 +13,12 @@
       homeManagerModules.default = import ./home-manager.nix;
       checks = eachSystem (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in {
-          tests = pkgs.runCommand "agent-wake-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          tests = pkgs.runCommand "agent-wake-tests" { nativeBuildInputs = [ pkgs.python3 pkgs.zsh ]; } ''
             export PYTHONDONTWRITEBYTECODE=1
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''export TMPDIR="$PWD"''}
             python3 -m unittest discover -s ${./scripts}
+            sh ${./.}/tests/rex-session-start.sh
+            sh ${./.}/tests/rex-title-stop.sh
             touch "$out"
           '';
         });

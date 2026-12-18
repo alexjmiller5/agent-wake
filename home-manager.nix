@@ -31,6 +31,11 @@ in {
       default = { };
       description = "Nonsecret defaults for the interactive CLI and login worker.";
     };
+    enableZshIntegration = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Title Rex tabs after the running shell command in interactive zsh.";
+    };
     launchdLabel = lib.mkOption {
       type = lib.types.str;
       default = "org.agent-wake.worker";
@@ -40,6 +45,9 @@ in {
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     { home.packages = [ executable ]; }
+    (lib.mkIf cfg.enableZshIntegration {
+      programs.zsh.initContent = "source ${cfg.package}/share/agent-wake/rex-title.zsh";
+    })
     (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
       launchd.agents.agent-wake = {
         enable = true;
