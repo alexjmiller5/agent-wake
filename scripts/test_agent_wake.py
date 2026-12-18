@@ -453,11 +453,12 @@ class RexWakeTests(Base):
                          [("rex-claude", self.BLOCK, "session")])
         self.assertNotIn("verdict wait", out.getvalue())
 
-    def rex_screen(self, typed="", suggestion="", box=True):
+    def rex_screen(self, typed="", suggestion="", box=True, name=""):
         rule = "\x1b[0m\x1b[38;2;136;136;136m" + "\u2500" * 20 + "\x1b[0m"
+        top = rule + (f" {name} \x1b[38;2;136;136;136m\u2500\x1b[0m" if name else "")
         line = ("\x1b[0m\x1b[38;2;168;168;168m\u276f\xa0\x1b[0m" + typed
                 + (f"\x1b[2m{suggestion}\x1b[0m" if suggestion else ""))
-        return "\n".join(["output", rule, line, rule, "status"] if box else ["Do you want to proceed?", "1. Yes"])
+        return "\n".join(["output", top, line, rule, "status"] if box else ["Do you want to proceed?", "1. Yes"])
 
     def rex_claude(self, state="idle", session="claude-session", screen=None, name="claude"):
         (self.bin / "screen.vt").write_text(screen if screen is not None else self.rex_screen())
@@ -484,6 +485,8 @@ esac
         with patch.object(aw, "STATE", self.tmp):
             job = self.rex_claude(screen=self.rex_screen(suggestion="try this"))
             self.assertEqual(aw.deliver(job, "wake up", lambda _: None, attempts=1), "delivered")
+            named = self.rex_claude(screen=self.rex_screen(name="Session Name"))
+            self.assertEqual(aw.deliver(named, "wake up", lambda _: None, attempts=1), "delivered")
             self.assertEqual(aw.read_record(aw.rex_turn_path(self.BLOCK))["state"], "busy")
         log = (self.bin / "rex.log").read_text()
         self.assertIn(f"send -s {self.BLOCK} -b {self.BLOCK} wake up", log)
@@ -519,6 +522,23 @@ esac
             self.assertEqual(aw.read_record(self.tmp / "other.json")["next_check"], 9999)
             aw.rex_claude_turn("start", "claude-session", self.BLOCK)
             self.assertEqual(aw.read_record(aw.rex_turn_path(self.BLOCK))["state"], "busy")
+
+    def test_wakes_armed_before_live_delivery_are_adopted_by_the_session_pane(self):
+        with patch.object(aw, "STATE", self.tmp), patch.object(aw.time, "time", return_value=5000), \
+                patch.object(aw, "rex_wake_changed"):
+            old = self.rex_claude()
+            old.update(mode="resume-only", rex_block=None, phase="ready", next_check=None)
+            closed = dict(old, id="closed", agent_session="no-open-pane")
+            for job in (old, closed):
+                aw.write_record(self.tmp / f"{job['id']}.json", job)
+            aw.recover_interrupted()
+            adopted = aw.read_record(self.tmp / f"{old['id']}.json")
+            self.assertEqual((adopted["mode"], adopted["rex_block"], adopted["next_check"]),
+                             ("rex-claude", self.BLOCK, 5000))
+            self.assertEqual(aw.read_record(self.tmp / "closed.json"), closed)
+            aw.write_record(self.tmp / f"{old['id']}.json", old)
+            aw.rex_claude_turn("start", "claude-session", self.BLOCK)
+            self.assertEqual(aw.read_record(self.tmp / f"{old['id']}.json")["mode"], "rex-claude")
 
 if __name__ == "__main__":
     unittest.main()

@@ -183,7 +183,8 @@ def typed_input(vt):
     for i in range(len(lines) - 2, 0, -1):
         if not plain[i].startswith("\u276f"):
             continue
-        if not (set(plain[i - 1]) <= {"\u2500"} and set(plain[i + 1]) <= {"\u2500"}):
+        # A named session prints its name inside the box's top rule.
+        if not (plain[i - 1][:1] in ("", "\u2500") and set(plain[i + 1]) <= {"\u2500"}):
             return None
         typed, styled, after = [], False, False
         pos = 0
@@ -934,6 +935,19 @@ def rex_hook(argv):
         print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
 
 
+def adopt_rex_claude(now):
+    """Wakes armed before live delivery existed go to the pane their session reports turns from.
+
+    Call under store_lock."""
+    panes = {(read_record(path) or {}).get("session"): path.stem[len("turn-"):]
+             for path in (STATE / "rex").glob("turn-block:*.json")}
+    for path, job in saved_jobs():
+        if (job.get("agent") == "claude" and job.get("mode") == "resume-only"
+                and job.get("phase") in ("waiting", "ready") and job.get("agent_session") in panes):
+            write_record(path, job | {"mode": "rex-claude", "rex_block": panes[job["agent_session"]],
+                                      "next_check": now})
+
+
 def rex_claude_turn(action, session, block):
     """Record whether this Rex Claude is between turns; a turn end delivers held wakes at once."""
     (STATE / "rex").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -941,6 +955,7 @@ def rex_claude_turn(action, session, block):
     with store_lock():
         write_record(rex_turn_path(block), {"session": session, "at": now,
                                             "state": "idle" if action == "stop" else "busy"})
+        adopt_rex_claude(now)
         if action != "stop":
             return
         for path, job in saved_jobs():
@@ -1158,6 +1173,7 @@ def recover_interrupted():
     waiting = {}
     now = time.time()
     with store_lock():
+        adopt_rex_claude(now)
         for path, job in saved_jobs():
             if job.get("phase") == "waiting":
                 waiting[(job.get("agent"), job.get("agent_session"))] = job
