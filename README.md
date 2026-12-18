@@ -26,6 +26,8 @@ Install Agent Wake in the agent's `PATH` and register the commands below as nati
 
 A single-pane Rex tab moves to **Verdict Review Pending** while any Verdict review is waiting. Other waits use **Agent Wake Pending**. When the last review clears, the tab moves to Agent Wake Pending if another wait remains. When all waits clear, it returns to its original session without taking focus. Messages leave the tab parked. Turn hooks retry missed moves. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_VERDICT_SESSION` and `AGENT_WAKE_REX_SESSION` to customize the two names.
 
+Claude in Rex has no live input channel, so a Verdict arm there records the review for resume and tells the agent to run `verdict wait <id>` as a harness background command, whose exit wakes the live session.
+
 For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact thread to a single local `codex --remote unix://… resume <thread>` client and verifies its foreground process in Rex. Missing or ambiguous clients leave tabs in place. Wake delivery works independently of tab placement.
 
 ## Integration settings

@@ -1,3 +1,4 @@
+import io
 """Tests for agent-wake. No launchd, no Herdr, no network: fake commands on PATH.
 
 Run: python3 -m unittest test_agent_wake.py   (from this directory)
@@ -444,6 +445,17 @@ class RexWakeTests(Base):
             aw.main(["cmd", "true"])
         submit.assert_not_called()
 
+
+    def test_rex_claude_verdict_arm_tells_the_agent_to_start_a_background_wait(self):
+        with patch.dict(os.environ, {
+            "AGENT_SHELL": "claude", "AGENT_OP_SESSION": "claude-session", "REX_BLOCK": "block:same",
+            "VERDICT_URL": "https://verdict.example", "HOME": os.environ.get("HOME", "/tmp"),
+        }, clear=True), patch.object(aw, "submit"), patch.object(aw, "rex_wake_changed"), \
+                patch.object(aw, "save_wake", side_effect=lambda job: (None, "")), \
+                patch.object(aw, "worker_healthy", return_value=True), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            aw.main(["verdict", "rev123"])
+        self.assertIn("run `verdict wait rev123` as a background command", out.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

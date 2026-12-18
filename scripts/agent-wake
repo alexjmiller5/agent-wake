@@ -505,7 +505,9 @@ def arm(ns):
     verb = "reused" if duplicate else "armed" if healthy else "saved"
     tail = ""
     if chosen.get("mode") == "resume-only":
-        tail += "; Rex Claude can recover this review on resume, live delivery is unavailable"
+        # Rex Claude has no input channel; a harness background command wakes the live session on exit.
+        tail += (f"; Rex Claude has no live delivery: run `verdict wait {chosen['args'][0]}` as a background"
+                 " command now so Done wakes you (this record covers resume)")
     if not healthy and chosen.get("phase"):
         tail += "; worker has no recent heartbeat, run agent-wake doctor"
     print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
