@@ -540,5 +540,19 @@ esac
             aw.rex_claude_turn("start", "claude-session", self.BLOCK)
             self.assertEqual(aw.read_record(self.tmp / f"{old['id']}.json")["mode"], "rex-claude")
 
+    def test_a_session_resumed_in_another_pane_takes_its_wakes_along(self):
+        moved = "block:01a2865d-5d6c-7cf0-9367-000000000002"
+        with patch.object(aw, "STATE", self.tmp), patch.object(aw.time, "time", return_value=5000), \
+                patch.object(aw, "rex_wake_changed"):
+            job = self.rex_claude()
+            job.update(phase="ready", next_check=9999)
+            aw.write_record(self.tmp / f"{job['id']}.json", job)
+            aw.rex_claude_turn("start", "claude-session", moved)
+            saved = aw.read_record(self.tmp / f"{job['id']}.json")
+            self.assertEqual((saved["rex_block"], saved["next_check"]), (moved, 5000))
+            aw.write_record(self.tmp / f"{job['id']}.json", job)
+            aw.recover_interrupted()
+            self.assertEqual(aw.read_record(self.tmp / f"{job['id']}.json")["rex_block"], moved)
+
 if __name__ == "__main__":
     unittest.main()

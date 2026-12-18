@@ -936,15 +936,20 @@ def rex_hook(argv):
 
 
 def adopt_rex_claude(now):
-    """Wakes armed before live delivery existed go to the pane their session reports turns from.
+    """Point each Claude wake at the pane its session last reported a turn from.
 
+    Covers wakes armed before live delivery existed and sessions resumed in another pane.
     Call under store_lock."""
-    panes = {(read_record(path) or {}).get("session"): path.stem[len("turn-"):]
-             for path in (STATE / "rex").glob("turn-block:*.json")}
+    panes = {}
+    for path in (STATE / "rex").glob("turn-block:*.json"):
+        turn = read_record(path) or {}
+        if turn.get("at", 0) >= panes.get(turn.get("session"), (0,))[0]:
+            panes[turn.get("session")] = (turn.get("at", 0), path.stem[len("turn-"):])
     for path, job in saved_jobs():
-        if (job.get("agent") == "claude" and job.get("mode") == "resume-only"
-                and job.get("phase") in ("waiting", "ready") and job.get("agent_session") in panes):
-            write_record(path, job | {"mode": "rex-claude", "rex_block": panes[job["agent_session"]],
+        if (job.get("agent") == "claude" and job.get("mode") in ("resume-only", "rex-claude")
+                and job.get("phase") in ("waiting", "ready") and job.get("agent_session") in panes
+                and job.get("rex_block") != panes[job["agent_session"]][1]):
+            write_record(path, job | {"mode": "rex-claude", "rex_block": panes[job["agent_session"]][1],
                                       "next_check": now})
 
 
