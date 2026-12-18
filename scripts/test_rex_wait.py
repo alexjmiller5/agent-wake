@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from test_agent_wake import Base, aw
@@ -32,6 +34,8 @@ class RexWaitTests(Base):
         })
 
     def rex(self, *args, env=None):
+        if getattr(self, "pane_closed", False) and args[0] == "block":
+            raise subprocess.CalledProcessError(3, "rex", stderr=f'Error: block target "{self.block}" not found: x')
         match args:
             case ("block", "call", "-s", self.block, "-b", self.block, "process"):
                 return {"foreground": {"pid": self.pid, "user_id": os.getuid(), "name": "codex"}}
@@ -116,6 +120,36 @@ class RexWaitTests(Base):
         with patch.object(aw, "verdict_state", return_value=({"status": "closed"}, None)):
             aw.advance(path, 1)
         self.assertEqual(self.current, self.origin)
+
+    def parked(self):
+        return (self.state / "rex" / f"{self.block}.json").exists()
+
+    def test_a_closed_pane_is_forgotten_quietly(self):
+        self.lifecycle("stop")
+        self.pane_closed = True
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            aw.cancel_saved("abcd1234")
+        self.assertEqual((self.parked(), errors.getvalue()), (False, ""))
+
+    def test_worker_start_forgets_closed_panes_with_nothing_waiting(self):
+        self.lifecycle("stop")
+        path = self.state / "abcd1234.json"
+        aw.write_record(path, aw.read_record(path) | {"phase": "acknowledged"})
+        self.pane_closed = True
+        aw.recover_interrupted()
+        self.assertFalse(self.parked())
+
+    def test_a_conversation_seen_in_another_pane_leaves_its_old_tab_behind(self):
+        self.lifecycle("stop")
+        event = {"hook_event_name": "Stop", "session_id": self.identity[1]}
+        for verified, parked in [(False, True), (123, False)]:
+            self.verify.return_value = verified
+            with patch.dict(os.environ, self.env | {"REX_BLOCK": self.block[:-1] + "2"}, clear=True), \
+                 patch("sys.stdin", io.StringIO(json.dumps(event))):
+                aw.main(["rex-hook", "codex", "stop"])
+            self.assertEqual(self.parked(), parked)
+        self.assertEqual(self.moves, [(self.origin, self.pending)])
 
     def test_replaced_process_never_moves(self):
         self.lifecycle("stop")

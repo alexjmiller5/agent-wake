@@ -900,7 +900,13 @@ def rex_wake_changed(job, action):
             return
         for path in (STATE / "rex").glob("block:*.json"):
             if (read_record(path) or {}).get("owner") == list(identity):
-                rex_wait_lifecycle("close", identity, path.stem, job.get("env"))
+                try:
+                    rex_wait_lifecycle("close", identity, path.stem, job.get("env"))
+                except subprocess.CalledProcessError as error:
+                    if f'block target "{path.stem}" not found' not in (error.stderr or ""):
+                        raise
+                    # The pane closed, e.g. the conversation resumed in another one.
+                    path.unlink(missing_ok=True)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
 
@@ -925,6 +931,12 @@ def rex_hook(argv):
             if opts.agent == "claude" and re.fullmatch(REX_BLOCK_ID, block):
                 rex_claude_turn(opts.action, session, block)
             if re.fullmatch(REX_BLOCK_ID, block):
+                # A conversation verified in this pane has left any other tab it parked.
+                left = [path for path in (STATE / "rex").glob("block:*.json")
+                        if path.stem != block and (read_record(path) or {}).get("owner") == list(identity)]
+                if left and rex_hook_pid(block, opts.agent):
+                    for path in left:
+                        path.unlink(missing_ok=True)
                 rex_wait_lifecycle(opts.action, identity, block)
             elif opts.agent == "codex" and opts.action == "stop" and any(
                 job.get("phase") == "waiting" and (job.get("agent"), job.get("agent_session")) == identity
@@ -1190,6 +1202,10 @@ def recover_interrupted():
                   and job.get("next_check", now) > now and not job.get("error")):
                 job.update(next_check=now, last_ok_at=None)
                 write_record(path, job)
+    for path in (STATE / "rex").glob("block:*.json"):
+        owner = tuple((read_record(path) or {}).get("owner") or ())
+        if len(owner) == 2:
+            waiting.setdefault(owner, {"agent": owner[0], "agent_session": owner[1]})
     for job in waiting.values():
         rex_wake_changed(job, "close")
 
