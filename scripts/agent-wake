@@ -1187,11 +1187,13 @@ def advance(path, now):
 
 
 def recover_interrupted():
-    waiting = {}
+    waiting, known = {}, {}
     now = time.time()
     with store_lock():
         adopt_rex_claude(now)
         for path, job in saved_jobs():
+            # The worker reaches Rex through the environment a wake was armed in.
+            known[None] = known[(job.get("agent"), job.get("agent_session"))] = job
             if job.get("phase") == "waiting":
                 waiting[(job.get("agent"), job.get("agent_session"))] = job
             if job.get("phase") == "sending":
@@ -1205,7 +1207,8 @@ def recover_interrupted():
     for path in (STATE / "rex").glob("block:*.json"):
         owner = tuple((read_record(path) or {}).get("owner") or ())
         if len(owner) == 2:
-            waiting.setdefault(owner, {"agent": owner[0], "agent_session": owner[1]})
+            waiting.setdefault(owner, {"agent": owner[0], "agent_session": owner[1],
+                                       "env": (known.get(owner) or known.get(None) or {}).get("env")})
     for job in waiting.values():
         rex_wake_changed(job, "close")
 
