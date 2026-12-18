@@ -437,25 +437,88 @@ class RexWakeTests(Base):
                 self.assertEqual(self.exchange(replies, deliver), [request] * len(replies))
                 self.assertEqual(self.herdr_calls(), [])
 
-    def test_rex_claude_fails_at_arm_without_creating_a_herdr_wake(self):
-        with patch.dict(os.environ, {
-            "AGENT_SHELL": "claude", "AGENT_OP_SESSION": "claude-session", "REX_BLOCK": "block:same",
-        }, clear=True), patch.object(aw, "submit") as submit, \
-                self.assertRaisesRegex(SystemExit, "Rex Claude.*native"):
-            aw.main(["cmd", "true"])
-        submit.assert_not_called()
+    BLOCK = "block:01a2865d-5d6c-7cf0-9367-70d2c643da8f"
 
-
-    def test_rex_claude_verdict_arm_tells_the_agent_to_start_a_background_wait(self):
+    def test_rex_claude_arms_any_trigger_for_live_delivery(self):
         with patch.dict(os.environ, {
-            "AGENT_SHELL": "claude", "AGENT_OP_SESSION": "claude-session", "REX_BLOCK": "block:same",
-            "VERDICT_URL": "https://verdict.example", "HOME": os.environ.get("HOME", "/tmp"),
-        }, clear=True), patch.object(aw, "submit"), patch.object(aw, "rex_wake_changed"), \
-                patch.object(aw, "save_wake", side_effect=lambda job: (None, "")), \
+            "AGENT_SHELL": "claude", "AGENT_OP_SESSION": "claude-session", "REX_BLOCK": self.BLOCK,
+            "HOME": os.environ.get("HOME", "/tmp"),
+        }, clear=True), patch.object(aw, "STATE", self.tmp), patch.object(aw, "rex_wake_changed"), \
                 patch.object(aw, "worker_healthy", return_value=True), \
                 patch("sys.stdout", new_callable=io.StringIO) as out:
-            aw.main(["verdict", "rev123"])
-        self.assertIn("run `verdict wait rev123` as a background command", out.getvalue())
+            aw.main(["cmd", "true"])
+        with patch.object(aw, "STATE", self.tmp):
+            jobs = [job for _, job in aw.saved_jobs()]
+        self.assertEqual([(j["mode"], j["rex_block"], j["agent_session"]) for j in jobs],
+                         [("rex-claude", self.BLOCK, "session")])
+        self.assertNotIn("verdict wait", out.getvalue())
+
+    def rex_screen(self, typed="", suggestion="", box=True):
+        rule = "\x1b[0m\x1b[38;2;136;136;136m" + "\u2500" * 20 + "\x1b[0m"
+        line = ("\x1b[0m\x1b[38;2;168;168;168m\u276f\xa0\x1b[0m" + typed
+                + (f"\x1b[2m{suggestion}\x1b[0m" if suggestion else ""))
+        return "\n".join(["output", rule, line, rule, "status"] if box else ["Do you want to proceed?", "1. Yes"])
+
+    def rex_claude(self, state="idle", session="claude-session", screen=None, name="claude"):
+        (self.bin / "screen.vt").write_text(screen if screen is not None else self.rex_screen())
+        tool(self.bin, "rex", f"""#!/bin/sh
+d="$(dirname "$0")"
+case "$*" in
+  *" process") echo '{{"foreground": {{"pid": 7, "name": "{name}", "user_id": {os.getuid()}}}}}' ;;
+  *capture*) cat "$d/screen.vt" ;;
+  *) echo "$*" >> "$d/rex.log" ;;
+esac
+""")
+        (self.tmp / "rex").mkdir(exist_ok=True)
+        if state:
+            aw.write_record(aw.rex_turn_path(self.BLOCK), {"session": session, "state": state, "at": 1})
+        job = self.job("cmd", ["true"])
+        job.update(mode="rex-claude", rex_block=self.BLOCK, agent="claude", agent_session="claude-session")
+        return job
+
+    def rex_sent(self):
+        log = self.bin / "rex.log"
+        return [line.split(" ", 3)[1:] for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_rex_claude_types_the_wake_and_presses_enter_when_idle_and_empty(self):
+        with patch.object(aw, "STATE", self.tmp):
+            job = self.rex_claude(screen=self.rex_screen(suggestion="try this"))
+            self.assertEqual(aw.deliver(job, "wake up", lambda _: None, attempts=1), "delivered")
+            self.assertEqual(aw.read_record(aw.rex_turn_path(self.BLOCK))["state"], "busy")
+        log = (self.bin / "rex.log").read_text()
+        self.assertIn(f"send -s {self.BLOCK} -b {self.BLOCK} wake up", log)
+        self.assertIn(f"send-key -s {self.BLOCK} -b {self.BLOCK} enter", log)
+
+    def test_rex_claude_holds_the_wake_when_busy_typing_or_in_a_dialog(self):
+        for kw in ({"state": "busy"}, {"screen": self.rex_screen(typed="half a mess")},
+                   {"screen": self.rex_screen(box=False)}):
+            with self.subTest(kw=kw), patch.object(aw, "STATE", self.tmp):
+                job = self.rex_claude(**kw)
+                self.assertEqual(aw.deliver(job, "wake up", lambda _: None, attempts=1), "blocked")
+                self.assertFalse((self.bin / "rex.log").exists())
+
+    def test_rex_claude_never_types_into_another_session_or_program(self):
+        for kw, expected in (({"session": "other"}, "pane-changed"), ({"state": None}, "pane-gone"),
+                             ({"name": "zsh"}, "pane-gone")):
+            with self.subTest(kw=kw), patch.object(aw, "STATE", self.tmp):
+                aw.rex_turn_path(self.BLOCK).unlink(missing_ok=True)
+                job = self.rex_claude(**kw)
+                self.assertEqual(aw.deliver(job, "wake up", lambda _: None, attempts=1), expected)
+                self.assertFalse((self.bin / "rex.log").exists())
+
+    def test_rex_claude_turn_end_marks_idle_and_releases_held_wakes(self):
+        with patch.object(aw, "STATE", self.tmp), patch.object(aw.time, "time", return_value=5000):
+            job = self.rex_claude(state="busy")
+            job.update(phase="ready", next_check=9999)
+            other = dict(job, id="other", agent_session="someone-else")
+            aw.write_record(self.tmp / f"{job['id']}.json", job)
+            aw.write_record(self.tmp / "other.json", other)
+            aw.rex_claude_turn("stop", "claude-session", self.BLOCK)
+            self.assertEqual(aw.read_record(aw.rex_turn_path(self.BLOCK))["state"], "idle")
+            self.assertEqual(aw.read_record(self.tmp / f"{job['id']}.json")["next_check"], 5000)
+            self.assertEqual(aw.read_record(self.tmp / "other.json")["next_check"], 9999)
+            aw.rex_claude_turn("start", "claude-session", self.BLOCK)
+            self.assertEqual(aw.read_record(aw.rex_turn_path(self.BLOCK))["state"], "busy")
 
 if __name__ == "__main__":
     unittest.main()

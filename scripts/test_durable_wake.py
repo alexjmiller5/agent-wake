@@ -129,14 +129,16 @@ printf '%s\\n' '{"status":"open","task":"found-from-server"}'
         self.assertEqual(self.read(path)["phase"], "waiting")
         self.assertEqual(self.read(path)["task"], "found-from-server")
 
-    def test_rex_claude_tracks_review_without_attempting_live_delivery(self):
+    def test_rex_claude_holds_a_review_wake_mid_turn_and_keeps_it_for_resume(self):
+        block = "block:01a2865d-5d6c-7cf0-9367-70d2c643da8f"
         with patch.dict(os.environ, {"AGENT_SHELL": "claude", "AGENT_OP_SESSION": "claude-own",
-                                     "REX_BLOCK": "block:own"}):
+                                     "REX_BLOCK": block}):
+            aw.rex_claude_turn("start", "own", block)
             self.review("done")
             path = self.arm()
             aw.advance(path, self.read(path)["armed"] + 1)
         self.assertEqual(self.read(path)["phase"], "ready")
-        self.assertIsNone(self.read(path)["next_check"])
+        self.assertEqual(self.read(path)["error"], "Agent is busy or blocked")
         self.assertIn("review-42", aw.resume_context(("claude", "own")))
         self.assertNotIn("review-42", aw.resume_context(("claude", "someone-else")))
 

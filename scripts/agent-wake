@@ -166,7 +166,77 @@ def pi_request(path, session, **payload):
             return None
 
 
+REX_BLOCK_ID = r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+SGR = re.compile(r"\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def rex_turn_path(block):
+    return STATE / "rex" / f"turn-{block}.json"
+
+
+def typed_input(vt):
+    """Text the user has typed into Claude's input box; None when no box is on screen.
+
+    Typed text renders in the default color; suggestions and placeholders are colored or dim."""
+    lines = vt.replace("\r", "").split("\n")
+    plain = [SGR.sub("", line).replace("\xa0", " ").strip() for line in lines]
+    for i in range(len(lines) - 2, 0, -1):
+        if not plain[i].startswith("\u276f"):
+            continue
+        if not (set(plain[i - 1]) <= {"\u2500"} and set(plain[i + 1]) <= {"\u2500"}):
+            return None
+        typed, styled, after = [], False, False
+        pos = 0
+        for match in SGR.finditer(lines[i] + "\x1b[0m"):
+            chunk = lines[i][pos:match.start()]
+            for ch in chunk:
+                if after and not styled and not ch.isspace():
+                    typed.append(ch)
+                after = after or ch == "\u276f"
+            if match.group(1) is not None:
+                codes = match.group(1).split(";")
+                styled = codes not in ([""], ["0"])
+            pos = match.end()
+        return "".join(typed)
+    return None
+
+
+def rex_claude_send(job, text):
+    block = job["rex_block"]
+    turn = read_record(rex_turn_path(block)) or {}
+    if turn.get("session") != job["agent_session"]:
+        return "pane-changed" if turn else "pane-gone"
+    if turn.get("state") != "idle":
+        return "blocked"
+    rex = ["rex", "--autostart=false", "--timeout=2s"]
+    try:
+        foreground = rex_json("block", "call", "-s", block, "-b", block, "process",
+                              env=job["env"]).get("foreground") or {}
+        if foreground.get("user_id") != os.getuid() or foreground.get("name") not in ("claude", "node"):
+            return "pane-gone"
+        screen = subprocess.run(rex + ["capture", "-s", block, "-b", block, "--format=vt"], env=job["env"],
+                                capture_output=True, text=True, errors="replace", timeout=5, check=True).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "pane-gone"
+    if typed_input(screen) != "":
+        return "blocked"  # a dialog is open or the user is mid-message: wait for the next turn end
+    with store_lock():
+        write_record(rex_turn_path(block), turn | {"state": "busy", "at": time.time()})
+    for argv in (["send", "-s", block, "-b", block, text], ["send-key", "-s", block, "-b", block, "enter"]):
+        result = sh(job, rex + argv, timeout=10)
+        if not result or result.returncode:
+            return "undeliverable"  # An uncertain send must never be replayed.
+    return "delivered"
+
+
 def deliver(job, text, sleep, attempts=30):
+    if job.get("mode") == "rex-claude":
+        for attempt in range(attempts):
+            result = rex_claude_send(job, text)
+            if result != "blocked" or attempts == 1:
+                return result
+            sleep(60)
+        return "undeliverable"
     if job.get("agent") == "codex":
         result = sh(job, ["codex", "queue", "--thread", job["agent_session"], "--message", text])
         return "delivered" if result and result.returncode == 0 else "undeliverable"
@@ -453,9 +523,9 @@ def destination(ns):
             and identity and identity[0] in ("claude", "pi")):
         agent, session = identity
         if agent == "claude":
-            if ns.trigger != "verdict":
-                raise SystemExit("Rex Claude has no native wake channel available; no wake was armed")
-            mode = "resume-only"
+            if not re.fullmatch(REX_BLOCK_ID, os.environ["REX_BLOCK"]):
+                raise SystemExit("this Rex block ID is not valid; no wake was armed")
+            mode = "rex-claude"
         else:
             pi_socket = os.environ.get("AGENT_WAKE_PI_SOCKET")
             if not pi_socket or pi_request(pi_socket, session) != "ready":
@@ -468,7 +538,8 @@ def destination(ns):
     env |= verdict_route(os.environ)
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
     return {"agent": agent, "agent_session": session, "pane": pane, "herdr_session": hs,
-            "mode": mode, "pi_socket": pi_socket, "env": env}
+            "mode": mode, "pi_socket": pi_socket, "env": env,
+            "rex_block": os.environ["REX_BLOCK"] if mode == "rex-claude" else None}
 
 
 def arm(ns):
@@ -504,10 +575,6 @@ def arm(ns):
     healthy = worker_healthy()
     verb = "reused" if duplicate else "armed" if healthy else "saved"
     tail = ""
-    if chosen.get("mode") == "resume-only":
-        # Rex Claude has no input channel; a harness background command wakes the live session on exit.
-        tail += (f"; Rex Claude has no live delivery: run `verdict wait {chosen['args'][0]}` as a background"
-                 " command now so Done wakes you (this record covers resume)")
     if not healthy and chosen.get("phase"):
         tail += "; worker has no recent heartbeat, run agent-wake doctor"
     print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
@@ -823,7 +890,7 @@ def rex_wake_changed(job, action):
     try:
         if action == "arm":
             block = os.environ.get("REX_BLOCK", "")
-            if re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", block):
+            if re.fullmatch(REX_BLOCK_ID, block):
                 rex_wait_lifecycle(action, identity, block)
             else:
                 remote = remote_codex_tab(identity)
@@ -854,7 +921,9 @@ def rex_hook(argv):
         if isinstance(session, str) and session:
             identity = (opts.agent, session)
             block = os.environ.get("REX_BLOCK", "")
-            if re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", block):
+            if opts.agent == "claude" and re.fullmatch(REX_BLOCK_ID, block):
+                rex_claude_turn(opts.action, session, block)
+            if re.fullmatch(REX_BLOCK_ID, block):
                 rex_wait_lifecycle(opts.action, identity, block)
             elif opts.agent == "codex" and opts.action == "stop" and any(
                 job.get("phase") == "waiting" and (job.get("agent"), job.get("agent_session")) == identity
@@ -863,6 +932,21 @@ def rex_hook(argv):
                 rex_wake_changed({"agent": opts.agent, "agent_session": session}, "arm")
     except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
         print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
+
+
+def rex_claude_turn(action, session, block):
+    """Record whether this Rex Claude is between turns; a turn end delivers held wakes at once."""
+    (STATE / "rex").mkdir(mode=0o700, parents=True, exist_ok=True)
+    now = time.time()
+    with store_lock():
+        write_record(rex_turn_path(block), {"session": session, "at": now,
+                                            "state": "idle" if action == "stop" else "busy"})
+        if action != "stop":
+            return
+        for path, job in saved_jobs():
+            if (job.get("mode") == "rex-claude" and job.get("phase") == "ready"
+                    and (job.get("agent_session"), job.get("rex_block")) == (session, block)):
+                write_record(path, job | {"next_check": now})
 
 
 def same_review(row, job):
