@@ -12,7 +12,7 @@ gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
 
 The managed login worker checks saved wakes and delivers to their exact native
 conversation. Verdict waits stay open unless an explicit deadline is supplied.
-Legacy transient jobs and the pane-bound disk watch retain their own lifecycle.
+Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
 """
 
 import argparse
@@ -62,7 +62,7 @@ def canonical_trigger(name):
     return trigger_aliases().get(name, name)
 
 
-def make_job(trigger, args, *, pane, herdr_session, agent_session, env, now, say=None, every=None, hours=None):
+def make_job(trigger, args, *, agent_session, env, now, say=None, every=None, hours=None):
     canonical = canonical_trigger(trigger)
     if canonical not in TRIGGERS:
         raise SystemExit(f"unknown trigger {trigger!r}; one of: {', '.join(TRIGGERS)}")
@@ -72,7 +72,7 @@ def make_job(trigger, args, *, pane, herdr_session, agent_session, env, now, say
     return {
         "id": secrets.token_hex(4), "trigger": trigger, "args": args, "say": say,
         "every": every or poll, "deadline": now + 3600 * (hours or default_hours),
-        "pane": pane, "herdr_session": herdr_session, "agent_session": agent_session,
+        "agent_session": agent_session,
         "env": env, "armed": now,
     }
 
@@ -252,54 +252,6 @@ def deliver(job, text, sleep, attempts=30):
                 reply, "undeliverable",
             )
         return "undeliverable"
-    if job.get("agent") in ("claude", "pi"):
-        for _ in range(attempts):
-            located = sh(job, ["herdr-native", "locate", "--agent", job["agent"],
-                               "--session", job["agent_session"]])
-            try:
-                if not located or located.returncode:
-                    return "pane-gone"
-                identity = json.loads(located.stdout)
-                if (identity["runtime"] != "core" or identity["agent"] != job["agent"]
-                        or identity["agent_session"]["value"] != job["agent_session"]):
-                    return "pane-changed"
-                terminal = identity["terminal_id"]
-                if not isinstance(terminal, str) or not terminal:
-                    return "pane-gone"
-            except (ValueError, KeyError, TypeError):
-                return "pane-gone"
-            request = {"jsonrpc": "2.0", "id": 1, "method": "terminal.send",
-                       "params": {"terminal": terminal, "text": text, "if": "idle"}}
-            sent = sh(job, ["herdr-core", "connect"], input=json.dumps(request) + "\n")
-            try:
-                reply = json.loads(sent.stdout)
-                kind = reply.get("error", {}).get("data", {}).get("kind")
-                if kind in ("blocked", "status_mismatch"):
-                    if attempts == 1:
-                        return "blocked"
-                    sleep(60)
-                    continue
-                return ("delivered" if sent.returncode == 0
-                        and reply.get("result", {}).get("started") is True else "undeliverable")
-            except (AttributeError, ValueError, TypeError):
-                return "undeliverable"  # An uncertain send must never be replayed.
-        return "undeliverable"
-    base = ["herdr", "--session", job["herdr_session"]]
-    for _ in range(attempts):
-        r = sh(job, base + ["agent", "get", job["pane"]])
-        try:
-            agent = json.loads(r.stdout)["result"]["agent"]
-        except Exception:
-            return "pane-gone"
-        if job["agent_session"] and agent.get("agent_session", {}).get("value") != job["agent_session"]:
-            return "pane-changed"
-        if agent.get("agent_status") != "blocked":
-            p = sh(job, base + ["agent", "prompt", job["pane"], text])
-            if p and p.returncode == 0:
-                return "delivered"
-        if attempts == 1 and agent.get("agent_status") == "blocked":
-            return "blocked"
-        sleep(60)
     return "undeliverable"
 
 
@@ -445,52 +397,14 @@ def agent_identity(env):
     return None
 
 
-def resolve_context():
-    ident = agent_identity(os.environ)
-    if not ident:
-        raise SystemExit("cannot tell which agent session this is; pass --pane and --herdr-session")
-    helper = os.environ.get("AGENT_WAKE_HERDR_SESSION_COMMAND")
-    command = json.loads(helper) if helper else ["herdr-session"]
-    try:
-        out = subprocess.run([*command, "current", "--agent", ident[0],
-                              "--session-id", ident[1]], capture_output=True, text=True)
-    except FileNotFoundError:
-        raise SystemExit("native session lookup requires a configured Herdr session command") from None
-    try:
-        cur = json.loads(out.stdout)
-        if out.returncode:
-            raise ValueError("session lookup failed")
-        return cur
-    except Exception:
-        raise SystemExit(f"this session's Herdr pane is unknown ({out.stderr.strip() or out.stdout.strip()})")
-
-
 def label(job_id):
     return f"agent-wake.{job_id}"
-
-
-def resolve_target(pane, herdr_session):
-    if pane:
-        return pane, herdr_session, None, None
-    ident = agent_identity(os.environ)
-    if ident and ident[0] == "codex":
-        return None, herdr_session, ident[1], "codex"
-    cur = resolve_context()
-    if cur.get("runtime") == "core":
-        if (not ident or cur.get("agent") != ident[0]
-                or cur.get("agent_session", {}).get("value") != ident[1]
-                or not cur.get("terminal_id")):
-            raise SystemExit("native session identity does not match the caller")
-        return None, herdr_session, ident[1], ident[0]
-    return cur["pane_id"], cur["herdr_session"], cur["agent_session"]["value"], None
 
 
 def target(job):
     if job.get("agent") == "codex":
         return f"Codex thread {job['agent_session']}"
-    if job.get("agent"):
-        return f"{job['agent'].title()} session {job['agent_session']}"
-    return f"pane {job['pane']}"
+    return f"{job['agent'].title()} session {job['agent_session']}"
 
 
 def verdict_route(env):
@@ -519,8 +433,7 @@ def destination(ns):
     pi_socket = None
     mode = "native"
     identity = agent_identity(os.environ)
-    if (not ns.pane and os.environ.get("REX_BLOCK")
-            and not os.environ.get("HC_TERMINAL_ID") and os.environ.get("HERDR_ENV") != "1"
+    if (os.environ.get("REX_BLOCK")
             and identity and identity[0] in ("claude", "pi")):
         agent, session = identity
         if agent == "claude":
@@ -532,13 +445,14 @@ def destination(ns):
             if not pi_socket or pi_request(pi_socket, session) != "ready":
                 raise SystemExit("this Rex Pi session has no verified native wake inbox; no wake was armed")
             mode = "pi-inbox"
-        pane, hs = None, None
+    elif identity and identity[0] == "codex":
+        agent, session = identity
     else:
-        pane, hs, session, agent = resolve_target(ns.pane, ns.herdr_session)
+        raise SystemExit("no native wake destination for this session; no wake was armed")
     env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
     env |= verdict_route(os.environ)
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
-    return {"agent": agent, "agent_session": session, "pane": pane, "herdr_session": hs,
+    return {"agent": agent, "agent_session": session,
             "mode": mode, "pi_socket": pi_socket, "env": env,
             "rex_block": os.environ["REX_BLOCK"] if mode == "rex-claude" else None}
 
@@ -547,8 +461,7 @@ def arm(ns):
     owner = destination(ns)
     if ns.resume and owner["agent"] != "codex":
         raise SystemExit("--resume requires a Codex conversation")
-    job = make_job(ns.trigger, ns.args, pane=owner["pane"], herdr_session=owner["herdr_session"],
-                   agent_session=owner["agent_session"], env=owner["env"], now=time.time(),
+    job = make_job(ns.trigger, ns.args, agent_session=owner["agent_session"], env=owner["env"], now=time.time(),
                    say=ns.say, every=ns.every, hours=ns.hours)
     job.update(owner, phase="waiting", next_check=job["armed"], resume=ns.resume)
     if ns.trigger == "laptop" and not job["args"]:
@@ -984,8 +897,8 @@ def rex_claude_turn(action, session, block):
 def same_review(row, job):
     return (job["trigger"] == row["trigger"] == "verdict"
             and row["args"] == job["args"]
-            and (row.get("agent"), row.get("agent_session"), row.get("pane")) ==
-            (job.get("agent"), job.get("agent_session"), job.get("pane"))
+            and (row.get("agent"), row.get("agent_session")) ==
+            (job.get("agent"), job.get("agent_session"))
             and row["env"].get(VERDICT_URL) == job["env"].get(VERDICT_URL))
 
 
@@ -1413,7 +1326,7 @@ def transfer(wake_id, source):
         job = owned_record(path, source)
         if source == new_identity or job.get("phase") not in ("waiting", "ready") or job.get("sending_at"):
             raise SystemExit("Transfer requires a different conversation and a wake without an attempted send")
-        namespace = argparse.Namespace(trigger=job["trigger"], pane=None, herdr_session="default")
+        namespace = argparse.Namespace(trigger=job["trigger"])
         new_owner = destination(namespace)
         if (new_owner["agent"], new_owner["agent_session"]) != new_identity:
             raise SystemExit("Could not verify a native destination for this conversation")
@@ -1591,8 +1504,6 @@ def main(argv):
     p.add_argument("--every", type=float, help="seconds between checks")
     p.add_argument("--for", dest="hours", type=float, help="hours before giving up")
     p.add_argument("--resume", action="store_true", help="ask Codex to resume the exact thread after queueing")
-    p.add_argument("--pane", help="Herdr pane to wake (default: this session's)")
-    p.add_argument("--herdr-session", default="default")
     opts = p.parse_args(argv)
     for value in (opts.every, opts.hours):
         if value is not None and (not math.isfinite(value) or value <= 0):

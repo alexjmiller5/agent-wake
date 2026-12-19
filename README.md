@@ -36,7 +36,7 @@ For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact 
 - `AGENT_WAKE_UNLOCK_CHECK` is a local command whose exit status is zero when unlocked.
 - `AGENT_WAKE_TRIGGER_ALIASES` maps legacy trigger names to canonical names as a JSON object.
 - `VERDICT_URL` and `VERDICT_PROXY_HEADERS_COMMAND` configure the Verdict CLI integration.
-- `AGENT_WAKE_HERDR_SESSION_COMMAND` and `AGENT_WAKE_REX_OWNER_COMMAND` accept JSON argument arrays for existing Herdr session lookup and Rex disk-watch ownership adapters.
+- `AGENT_WAKE_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.
 
 Run `just test` for the Python suite.
 
