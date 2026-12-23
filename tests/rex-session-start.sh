@@ -55,10 +55,10 @@ for agent in codex claude; do
   test -z "$output"
 done
 
-output=$(REX_TEST_FAIL=yes PATH="$fixture:/usr/bin:/bin" /bin/sh "$hook" claude 2>&1)
+output=$(REX_TEST_FAIL=yes PATH="$fixture:/usr/bin:/bin" /bin/sh "$hook" claude 2>&1 </dev/null)
 test -z "$output"
 
-output=$(PATH="$fixture/empty" /bin/sh "$hook" claude 2>&1)
+output=$(PATH="$fixture/empty" /bin/sh "$hook" claude 2>&1 </dev/null)
 test -z "$output"
 
 printf 'Rex hook passes context inside Rex and stays quiet otherwise\n'

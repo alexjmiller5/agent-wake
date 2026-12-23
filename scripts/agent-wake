@@ -5,6 +5,7 @@
     agent-wake status [--mine] [--json]
     agent-wake doctor [--recover ID [--apply]]
     agent-wake ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
+    agent-wake deliver claude|codex SESSION --key KEY --say TEXT [--cwd DIR]
     agent-wake watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
 
 Triggers: laptop [host] | unlock | mini-screen | disk [GB] | verdict <id> |
@@ -12,6 +13,8 @@ gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
 
 The managed login worker checks saved wakes and delivers to their exact native
 conversation. Verdict waits stay open unless an explicit deadline is supplied.
+`deliver` is for other services: it sends TEXT to an existing conversation,
+reopening a closed one, and exits 4 when that conversation cannot be resumed.
 Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
 """
 
@@ -42,6 +45,9 @@ ENV_PREFIXES = ("AGENT_", "XDG_")
 VERDICT_URL = "VERDICT_URL"
 VERDICT_COMMAND = "VERDICT_PROXY_HEADERS_COMMAND"
 
+MESSAGE = "message"  # Saved by `deliver`, already ready to send; not a trigger to arm.
+CANNOT_RESUME = 4  # Exit code: the conversation has no transcript on this Mac.
+
 # name: (min args, max args, poll seconds, default hours, what it waits for)
 TRIGGERS = {
     "laptop": (0, 1, 120, 72, lambda a: f"the laptop ({a[0] if a else 'configured host'}) answers ssh"),
@@ -51,6 +57,7 @@ TRIGGERS = {
     "verdict": (1, 1, 5, 168, lambda a: f"Verdict review {a[0]} is done"),
     "gh-run": (2, 2, 120, 24, lambda a: f"GitHub run {a[1]} in {a[0]} finished"),
     "cmd": (1, 1, 120, 72, lambda a: f"`{a[0]}` succeeds"),
+    MESSAGE: (1, 1, 60, 72, lambda a: f"message {a[0]} is delivered"),
 }
 
 
@@ -228,6 +235,40 @@ def rex_claude_send(job, text):
         if not result or result.returncode:
             return "undeliverable"  # An uncertain send must never be replayed.
     return "delivered"
+
+
+def claude_homes():
+    return [path for path in Path.home().glob(".claude*") if path.is_dir()]
+
+
+def claude_running(session):
+    """True while any Claude process on this Mac has the conversation open; None when unknown."""
+    try:
+        for path in (p for home in claude_homes() for p in (home / "sessions").glob("*.json")):
+            row = read_record(path)
+            if row and row.get("sessionId") == session:
+                command = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(int(row["pid"]))],
+                                         capture_output=True, text=True, timeout=5).stdout
+                if Path(command.strip()).name in ("claude", "node"):
+                    return True
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    return False
+
+
+def claude_transcript(session):
+    return any(True for home in claude_homes() for _ in (home / "projects").glob(f"*/{session}.jsonl"))
+
+
+def reopen_claude(job, text):
+    """Resume a closed conversation in a new Rex tab with the message as its next prompt."""
+    env = os.environ | job["env"]
+    name = env.get("AGENT_WAKE_REX_REOPEN_SESSION")
+    where = ["-s", rex_pending_session(name, lambda *a: rex_json(*a, env=job["env"]))] if name else []
+    launcher = json.loads(env.get("AGENT_WAKE_CLAUDE_COMMAND") or '["claude"]')
+    launcher[0] = shutil.which(launcher[0], path=env.get("PATH")) or launcher[0]
+    rex_json("run", *where, "-c", job["cwd"], "--focus=false", "--keep-open", "--shell=none", "--json",
+             "--", *launcher, "--resume", job["agent_session"], "--", text, env=job["env"])
 
 
 def deliver(job, text, sleep, attempts=30):
@@ -494,6 +535,41 @@ def arm(ns):
     print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
 
 
+def deliver_message(argv):
+    parser = argparse.ArgumentParser(prog="agent-wake deliver")
+    parser.add_argument("agent", choices=("claude", "codex"))
+    parser.add_argument("session")
+    parser.add_argument("--key", required=True, help="an unsent message with the same key is not repeated")
+    parser.add_argument("--say", required=True)
+    parser.add_argument("--cwd", default=str(Path.home()), help="where a closed conversation reopens")
+    opts = parser.parse_args(argv)
+    if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", opts.session):
+        parser.error("an exact conversation ID is required")
+    cwd = Path(opts.cwd).expanduser()
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    known = (claude_transcript(opts.session) if opts.agent == "claude" else
+             any(True for _ in codex_home.glob(f"*sessions/**/*{opts.session}.jsonl*")))
+    if not known or not cwd.is_dir():
+        print(f"{opts.agent} conversation {opts.session} cannot be resumed on this Mac", file=sys.stderr)
+        raise SystemExit(CANNOT_RESUME)
+    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
+    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
+    now = time.time()
+    job = make_job(MESSAGE, [opts.key], agent_session=opts.session, env=env, now=now, say=opts.say)
+    job.update(agent=opts.agent, mode="rex-claude" if opts.agent == "claude" else "native", pi_socket=None,
+               rex_block=None, cwd=str(cwd), resume=opts.agent == "codex", deadline=None,
+               phase="ready", ready_at=now, next_check=now)
+    with store_lock():
+        for _, row in saved_jobs():
+            if (row["trigger"] == MESSAGE and row["args"] == job["args"] and row["phase"] == "ready"
+                    and row["agent_session"] == opts.session):
+                print(f"reused {row['id']}: already waiting for {target(row)}")
+                return
+        write_record(STATE / f"{job['id']}.json", job)
+        adopt_rex_claude(now)
+    print(f"saved {job['id']}: message for {target(job)}")
+
+
 def arm_disk_watch(argv):
     parser = argparse.ArgumentParser(prog="agent-wake watch-disk")
     parser.add_argument("gib", nargs="?", type=float, default=10)
@@ -688,6 +764,17 @@ def rex_hook_pid(block, agent):
     return False
 
 
+def nested_claude():
+    table = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,comm="], text=True, timeout=2)
+    rows = {int(pid): (int(parent), Path(name).name) for pid, parent, name in
+            (line.split(None, 2) for line in table.splitlines() if len(line.split(None, 2)) == 3)}
+    pid, found = os.getppid(), 0
+    while pid in rows and pid > 1:
+        found += rows[pid][1] == "claude"
+        pid = rows[pid][0]
+    return found > 1
+
+
 @contextmanager
 def rex_move_lock():
     directory = STATE / "rex"
@@ -841,6 +928,8 @@ def rex_hook(argv):
         if isinstance(session, str) and session:
             identity = (opts.agent, session)
             block = os.environ.get("REX_BLOCK", "")
+            if opts.agent == "claude" and nested_claude():
+                return  # `claude -p` run by the pane's own agent inherits REX_BLOCK.
             if opts.agent == "claude" and re.fullmatch(REX_BLOCK_ID, block):
                 rex_claude_turn(opts.action, session, block)
             if re.fullmatch(REX_BLOCK_ID, block):
@@ -1014,7 +1103,15 @@ def send_saved(job):
         return "uncertain", "Pi inbox reply did not confirm acceptance", None
     result = deliver(job, text, lambda _: None, attempts=1)
     if result in ("pane-gone", "pane-changed"):
-        return "ready", result, None
+        # Two processes on one conversation would fork it: reopen only on proof that it is closed.
+        if job["trigger"] != MESSAGE or claude_running(job["agent_session"]) is not False:
+            return "ready", result, None
+        try:
+            reopen_claude(job, text)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            # Safe to retry: the next attempt first checks whether this one opened the conversation.
+            return "ready", f"Could not reopen the conversation ({type(error).__name__})", None
+        return "queued", None, "requested"
     if result == "delivered":
         return "queued", None, None
     if result == "blocked":
@@ -1485,6 +1582,8 @@ def main(argv):
         if not cancel_saved(wake_id):
             cancel(wake_id)
         return
+    if argv[:1] == ["deliver"]:
+        return deliver_message(argv[1:])
     if argv[:1] == ["watch-disk"]:
         return arm_disk_watch(argv[1:])
     if argv[:1] == ["rebind-verdict"]:
@@ -1498,7 +1597,7 @@ def main(argv):
         return rebind_verdict(opts.wake_id, opts.review_id, opts.old_origin, opts.recover_unregistered)
     p = argparse.ArgumentParser(prog="agent-wake", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("trigger", choices=(*TRIGGERS, *trigger_aliases()))
+    p.add_argument("trigger", choices=(*(t for t in TRIGGERS if t != MESSAGE), *trigger_aliases()))
     p.add_argument("args", nargs="*")
     p.add_argument("--say", help="message to send instead of the default")
     p.add_argument("--every", type=float, help="seconds between checks")

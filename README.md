@@ -14,6 +14,14 @@ agent-wake ack WAKE_ID
 
 Wake records default to `$XDG_STATE_HOME/agent-wake` or `~/.local/state/agent-wake`. Keep the same state directory when changing how Agent Wake is installed.
 
+## Messages from other services
+
+```sh
+agent-wake deliver claude SESSION_ID --key task-42 --say 'New email arrived' --cwd ~/work
+```
+
+`deliver` sends a message to an existing Claude or Codex conversation. A live session gets it like any other wake. A closed Claude conversation reopens in a new Rex tab with the message as its next prompt, but only once no process on this Mac has it open. An unsent message with the same `--key` is not repeated. Exit code 4 means the conversation cannot be resumed on this Mac.
+
 ## Pending wakes in Rex
 
 Install Agent Wake in the agent's `PATH` and register the commands below as native agent hooks. Codex and Claude pass their hook payload on standard input. Pi calls its commands from its extension lifecycle with `PI_SESSION_FILE` in the child environment.
@@ -35,6 +43,8 @@ For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact 
 - `AGENT_WAKE_LAPTOP_HOST` supplies a default SSH host for `laptop`.
 - `AGENT_WAKE_UNLOCK_CHECK` is a local command whose exit status is zero when unlocked.
 - `AGENT_WAKE_TRIGGER_ALIASES` maps legacy trigger names to canonical names as a JSON object.
+- `AGENT_WAKE_CLAUDE_COMMAND` is a JSON argument array that starts Claude when `deliver` reopens a conversation. The default is `["claude"]`.
+- `AGENT_WAKE_REX_REOPEN_SESSION` names the Rex session for reopened conversations. It is created if missing.
 - `VERDICT_URL` and `VERDICT_PROXY_HEADERS_COMMAND` configure the Verdict CLI integration.
 - `AGENT_WAKE_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.
 
