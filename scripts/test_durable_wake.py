@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from unittest.mock import patch
 
 from test_agent_wake import Base, aw, tool
@@ -113,21 +114,97 @@ echo "warning: resume failed" >&2
         self.assertEqual(self.read(path)["agent_session"], "replacement-thread")
         self.assertEqual(self.read(path)["id"], path.stem)
 
-    def test_modern_wait_uses_verdict_long_poll_and_treats_timeout_as_open(self):
-        self.review("open")
-        tool(self.bin, "verdict", """#!/bin/sh
-echo "$*" >> "$(dirname "$0")/calls"
-if [ "$1" = wait ]; then exit 3; fi
-printf '%s\\n' '{"status":"open","task":"found-from-server"}'
+    def listing_verdict(self, reviews, list_exit=0):
+        """A fake client: `show` answers one review, `list` answers them all."""
+        (self.bin / "reviews.json").write_text(json.dumps(reviews))
+        tool(self.bin, "verdict", f"""#!/bin/sh
+here="$(dirname "$0")"
+echo "$*" >> "$here/calls"
+case "$1" in
+  list) [ {list_exit} = 0 ] || exit {list_exit}
+        {sys.executable} -c 'import json,sys; print(json.dumps([r for r in json.load(open(sys.argv[1])) if r["status"] != "closed"]))' "$here/reviews.json";;
+  wait) exit 3;;
+  show) {sys.executable} -c 'import json,sys; r=[r for r in json.load(open(sys.argv[1])) if r["id"]==sys.argv[2]]; print(json.dumps(r[0])) if r else sys.exit(4)' "$here/reviews.json" "$2";;
+esac
 """)
+
+    def calls(self):
+        log = self.bin / "calls"
+        calls = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return calls
+
+    def later(self, path, seconds):
+        aw.LISTINGS.clear()  # the shared listing is only reused within one pass
+        aw.advance(path, self.read(path)["next_check"] + seconds)
+
+    def test_open_reviews_are_followed_through_one_shared_listing(self):
+        reviews = [{"id": "review-42", "status": "open", "number": 7, "task": "found-from-server"},
+                   {"id": "review-43", "status": "open", "number": 9}]
+        self.listing_verdict(reviews)
+        first = self.arm()
+        aw.main(["verdict", "review-43"])
+        second = next(p for p in self.state.glob("*.json") if p != first)
+        self.calls()
+        for path in (first, second):
+            aw.advance(path, self.read(path)["armed"] + 1)
+        self.assertEqual(sorted(self.calls()), ["show review-42", "show review-43"])
+        self.assertEqual(self.read(first)["task"], "found-from-server")
+        aw.LISTINGS.clear()
+        for path in (first, second):
+            aw.advance(path, self.read(path)["next_check"] + 1)
+        self.assertEqual(self.calls(), ["list --json --after 6"])
+        self.assertEqual([self.read(p)["phase"] for p in (first, second)], ["waiting", "waiting"])
+        # a listing that starts above an older review cannot answer for it
+        aw.LISTINGS.clear()
+        for path in (second, first):
+            aw.advance(path, self.read(path)["next_check"] + 1)
+        self.assertEqual(self.calls(), ["list --json --after 8", "list --json --after 6"])
+
+    def test_a_review_marked_done_in_the_listing_is_read_in_full(self):
+        reviews = [{"id": "review-42", "status": "open", "number": 7}]
+        self.listing_verdict(reviews)
         path = self.arm()
-        start = self.read(path)["armed"]
-        aw.advance(path, start + 1)
-        aw.advance(path, start + 30)
-        calls = (self.bin / "calls").read_text().splitlines()
-        self.assertEqual(calls, ["show review-42", "wait review-42 --timeout 25"])
+        aw.advance(path, self.read(path)["armed"] + 1)
+        self.listing_verdict([reviews[0] | {"status": "done", "done_at": 1000}])
+        self.calls()
+        with patch.object(aw, "send_saved", return_value=("queued", None, None)):
+            self.later(path, 1)
+        self.assertEqual(self.calls(), ["list --json --after 6", "show review-42"])
+        self.assertEqual(self.read(path)["phase"], "queued")
+        self.assertEqual(self.read(path)["done_at"], 1000)
+
+    def test_a_review_missing_from_the_listing_is_checked_directly(self):
+        reviews = [{"id": "review-42", "status": "open", "number": 7}]
+        self.listing_verdict(reviews)
+        path = self.arm()
+        aw.advance(path, self.read(path)["armed"] + 1)
+        self.listing_verdict([reviews[0] | {"status": "closed"}])
+        self.calls()
+        self.later(path, 1)
+        self.assertEqual(self.calls(), ["list --json --after 6", "show review-42"])
+        self.assertEqual(self.read(path)["phase"], "closed")
+
+    def test_a_client_without_json_listing_keeps_the_long_poll(self):
+        self.listing_verdict([{"id": "review-42", "status": "open", "number": 7}], list_exit=2)
+        path = self.arm()
+        aw.advance(path, self.read(path)["armed"] + 1)
+        self.calls()
+        self.later(path, 1)
+        self.assertEqual(self.calls(), ["list --json --after 6", "wait review-42 --timeout 25"])
         self.assertEqual(self.read(path)["phase"], "waiting")
-        self.assertEqual(self.read(path)["task"], "found-from-server")
+
+    def test_a_wake_saved_without_its_review_number_learns_it(self):
+        self.listing_verdict([{"id": "review-42", "status": "open", "number": 7}])
+        path = self.arm()
+        aw.advance(path, self.read(path)["armed"] + 1)
+        job = self.read(path)
+        job.pop("review_number")
+        aw.write_record(path, job)
+        self.calls()
+        self.later(path, 1)
+        self.assertEqual(self.calls(), ["show review-42"])
+        self.assertEqual(self.read(path)["review_number"], 7)
 
     def test_rex_claude_holds_a_review_wake_mid_turn_and_keeps_it_for_resume(self):
         block = "block:01a2865d-5d6c-7cf0-9367-70d2c643da8f"

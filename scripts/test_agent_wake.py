@@ -449,3 +449,42 @@ esac
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DueJobsTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / "state"
+        self.state.mkdir()
+        patcher = patch.object(aw, "STATE", self.state)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def save(self, wake, **fields):
+        job = self.job("cmd", ["true"]) | {"id": wake} | fields
+        aw.write_record(self.state / f"{wake}.json", job)
+        return self.state / f"{wake}.json"
+
+    def test_an_idle_pass_rereads_only_wakes_that_can_become_due(self):
+        finished = self.save("finished", phase="acknowledged", next_check=None)
+        waiting = self.save("waiting", phase="waiting", next_check=50)
+        later = self.save("later", phase="waiting", next_check=500)
+        seen, read = {}, []
+        original = aw.read_record
+        with patch.object(aw, "read_record", side_effect=lambda p: read.append(p) or original(p)):
+            self.assertEqual(aw.due_jobs(100, seen), [(50, waiting)])
+            self.assertCountEqual(read, [finished, waiting, later])
+            read.clear()
+            self.assertEqual(aw.due_jobs(100, seen), [(50, waiting)])
+            self.assertCountEqual(read, [waiting, later])
+            # a finished wake that is armed again is a new file, and is read again
+            self.save("finished", phase="ready", next_check=10)
+            self.assertEqual(aw.due_jobs(100, seen), [(10, finished), (50, waiting)])
+            finished.unlink()
+            aw.due_jobs(100, seen)
+            self.assertNotIn(finished, seen)
+
+    def test_foreign_and_unreadable_files_are_never_due(self):
+        (self.state / "broken.json").write_text("{")
+        self.save("other", id="mismatch", phase="waiting", next_check=1)
+        self.assertEqual(aw.due_jobs(100, {}), [])

@@ -34,6 +34,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -736,6 +737,38 @@ def read_record(path):
     return None
 
 
+def due_jobs(now, seen):
+    """(next_check, path) of every wake due for a worker step. `seen` keeps the
+    stat signature of files that cannot become due as they are (finished wakes,
+    foreign files), so an idle pass reads only the live ones."""
+    due, present = [], set()
+    with os.scandir(STATE) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json"):
+                continue
+            path = STATE / entry.name
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            present.add(path)
+            signature = (stat.st_mtime_ns, stat.st_ino, stat.st_size)
+            if seen.get(path) == signature:
+                continue
+            job = read_record(path)
+            if (not job or job.get("id") != path.stem
+                    or canonical_trigger(job.get("trigger")) not in (*TRIGGERS, "watch-disk")
+                    or job.get("phase") not in ("ready", "waiting") or job.get("next_check") is None):
+                seen[path] = signature
+                continue
+            seen.pop(path, None)
+            if job["next_check"] <= now:
+                due.append((job["next_check"], path))
+    for path in set(seen) - present:
+        del seen[path]
+    return sorted(due)
+
+
 def saved_jobs():
     for path in sorted(STATE.glob("*.json")):
         row = read_record(path)
@@ -1029,6 +1062,31 @@ def save_wake(job):
     return None, ""
 
 
+LISTINGS = {}  # Verdict server -> (fetched, lowest review number wanted - 1, {id: review} or None)
+LISTINGS_LOCK = threading.Lock()
+LISTING_SECONDS = 3  # shorter than a wake's poll, so each pass sees a fresh listing
+
+
+def verdict_listing(job, env, number):
+    """Every open and done review numbered from `number` up, by id. One
+    `verdict list` serves all wakes on the same server during a worker pass,
+    in place of a long poll per review. None when the installed client cannot
+    list as JSON or the call failed."""
+    key = (env.get(VERDICT_URL), env.get(VERDICT_COMMAND))
+    with LISTINGS_LOCK:  # held through the call: the other wakes of this pass reuse its answer
+        fetched, after, reviews = LISTINGS.get(key, (None, number - 1, None))
+        if fetched is not None and time.monotonic() - fetched < LISTING_SECONDS and after < number:
+            return reviews
+        after = min(after, number - 1)
+        result = sh(job, ["verdict", "list", "--json", "--after", str(after)], timeout=20, env=env)
+        try:
+            reviews = {review["id"]: review for review in json.loads(result.stdout)} if result and not result.returncode else None
+        except (ValueError, TypeError, KeyError):
+            reviews = None
+        LISTINGS[key] = (time.monotonic(), after, reviews)
+        return reviews
+
+
 def verdict_state(job, *, follow=False, show_timeout=15):
     saved_route = verdict_route(job["env"])
     current_route = verdict_route(os.environ)
@@ -1040,7 +1098,11 @@ def verdict_state(job, *, follow=False, show_timeout=15):
     wait_time = 25
     if job.get("deadline") is not None:
         wait_time = min(wait_time, max(0, job["deadline"] - time.time()))
-    if follow and wait_time >= 1:
+    number = job.get("review_number")
+    listing = verdict_listing(job, env, number) if follow and number else None
+    if listing is not None and listing.get(review, {}).get("status") == "open":
+        return listing[review], None
+    if follow and number and listing is None and wait_time >= 1:
         argv = ["verdict", "wait", review, "--timeout", str(int(wait_time))]
         result = sh(job, argv, timeout=wait_time + 12, env=env)
         if result and result.returncode == 3:
@@ -1148,6 +1210,8 @@ def advance(path, now):
                 changes.update(last_ok_at=now, failures=0, error=None)
                 if state.get("task"):
                     changes["task"] = state["task"]
+                if state.get("number"):
+                    changes["review_number"] = state["number"]
                 if state["status"] in ("closed", "missing"):
                     changes.update(phase=state["status"], next_check=None, finished_at=now)
                 if state["status"] == "done":
@@ -1244,7 +1308,7 @@ def worker(once=False):
         recover_interrupted()
         last_heartbeat = 0
         last_pruned = 0
-        running = {}
+        running, seen = {}, {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
             while True:
                 now = time.time()
@@ -1263,11 +1327,8 @@ def worker(once=False):
                             print(f"Wake {path.stem} failed a worker step ({type(error).__name__})",
                                   file=sys.stderr, flush=True)
                             mark_worker_error(path)
-                due = [(job["next_check"], path) for path, job in saved_jobs()
-                       if job.get("phase") in ("ready", "waiting")
-                       and job.get("next_check") is not None and job["next_check"] <= now
-                       and path not in running]
-                for _, path in sorted(due)[:12 - len(running)]:
+                due = [(at, path) for at, path in due_jobs(now, seen) if path not in running]
+                for _, path in due[:12 - len(running)]:
                     running[path] = executor.submit(advance, path, now)
                 if once:
                     for future in running.values():

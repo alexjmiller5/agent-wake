@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import os
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -90,6 +91,10 @@ esac
         self.assertEqual((self.jobs()[0]["phase"], self.runs()), ("ready", []))
 
     def test_a_dead_process_record_does_not_block_reopening(self):
+        try:
+            subprocess.run(["/bin/ps", "-p", "1"], capture_output=True, timeout=5)
+        except OSError:
+            self.skipTest("this sandbox cannot run ps")
         (self.sessions / "1.json").write_text(json.dumps({"sessionId": SESSION, "pid": 999999}))
         self.assertIs(aw.claude_running(SESSION), False)
 
