@@ -258,6 +258,20 @@ class CloudStoreTests(CloudBase):
         self.assertEqual(sorted(row["id"] for row in aw.status_rows()), sorted(["0000000b", local.stem]))
         self.assertEqual(aw.migrate_local(), 0)
 
+    def test_a_full_disk_does_not_stop_delivery(self):
+        self.review("done")
+        path = self.arm()
+        real = aw.write_record
+
+        def write(target, data):
+            if target.name == "worker-heartbeat":
+                raise OSError(28, "No space left on device")
+            real(target, data)
+
+        with patch.object(aw, "write_record", write):
+            aw.worker(once=True)
+        self.assertEqual(self.read(path)["phase"], "queued")
+
     def test_the_worker_moves_this_macs_wakes_when_it_first_starts_with_the_service(self):
         self.review("done")
         with patch.dict(os.environ, {"AGENT_WAKE_URL": ""}):

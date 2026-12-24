@@ -1600,7 +1600,10 @@ def worker(once=False):
             while True:
                 now = time.time()
                 if now - last_heartbeat >= 5:
-                    write_record(STATE / "worker-heartbeat", {"at": now, "pid": os.getpid()})
+                    try:
+                        write_record(STATE / "worker-heartbeat", {"at": now, "pid": os.getpid()})
+                    except OSError:
+                        pass  # a full disk must not stop wakes whose state is not on it
                     last_heartbeat = now
                 if now - last_pruned >= 3600:
                     prune_history(now)
