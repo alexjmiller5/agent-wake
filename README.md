@@ -14,6 +14,32 @@ agent-wake ack WAKE_ID
 
 Wake records default to `$XDG_STATE_HOME/agent-wake` or `~/.local/state/agent-wake`. Keep the same state directory when changing how Agent Wake is installed.
 
+## One list for every Mac
+
+By default each Mac keeps its own wakes in files. Set `AGENT_WAKE_URL` and the wakes are kept by the Agent Wake service in `cloud/` (a Cloudflare Worker with a D1 database) in place of those files:
+
+- Every Mac sees the same list in `agent-wake status`, with the Mac that hosts each wake.
+- A Mac's worker checks and delivers the wakes of the conversations it hosts. Nothing is lost when a Mac is wiped or replaced.
+- A conversation resumed on another Mac brings its open wakes along. A wake cannot follow a conversation that exists on no other Mac.
+- While the service is unreachable, no wake can be armed, acknowledged or listed. A worker keeps checking and delivering the wakes it already holds and saves the results when the service answers again.
+
+The legacy transient jobs and the session-bound disk watch stay in local files either way.
+
+To run the service: create the D1 database, put its ID in `cloud/wrangler.jsonc`, then `just migrate` and `just deploy`. Enroll each Mac with its own token and store it where only that Mac's user can read it:
+
+```sh
+cd cloud && ../scripts/client-token.py my-mac            # prints the token once
+cd cloud && ../scripts/client-token.py my-mac --revoke
+```
+
+Then set, for both the CLI and the worker (the Home Manager module's `environment` option does this):
+
+- `AGENT_WAKE_URL`: the service's address.
+- `AGENT_WAKE_TOKEN_COMMAND`: a JSON argument array that prints this Mac's token, or `AGENT_WAKE_TOKEN` for the token itself.
+- `AGENT_WAKE_HOST`: this Mac's name in the list. The default is its host name.
+
+The worker moves the wakes saved on the Mac into the service when it first starts with the address set, and keeps the old files in `migrated/` under the state directory. `agent-wake migrate` does the same by hand. `agent-wake doctor` shows when each Mac's worker last asked the service.
+
 ## Messages from other services
 
 ```sh
@@ -48,7 +74,7 @@ For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact 
 - `VERDICT_URL` and `VERDICT_PROXY_HEADERS_COMMAND` configure the Verdict CLI integration.
 - `AGENT_WAKE_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.
 
-Run `just test` for the Python suite.
+Run `just test` for the Python and service suites.
 
 ## Rex session tooling
 

@@ -1,0 +1,8 @@
+{
+	"name": "agent-wake",
+	"private": true,
+	"type": "module",
+	"scripts": { "test": "bun test test", "lint": "prettier --check src test", "format": "prettier --write src test" },
+	"devDependencies": { "prettier": "^3.8.3", "wrangler": "^4.173.1" },
+	"prettier": { "useTabs": true, "singleQuote": true, "trailingComma": "none", "printWidth": 110 }
+}

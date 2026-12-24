@@ -7,6 +7,7 @@
     agent-wake ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
     agent-wake deliver claude|codex SESSION --key KEY --say TEXT [--cwd DIR]
     agent-wake watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
+    agent-wake migrate
 
 Triggers: laptop [host] | unlock | mini-screen | disk [GB] | verdict <id> |
 gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
@@ -16,6 +17,10 @@ conversation. Verdict waits stay open unless an explicit deadline is supplied.
 `deliver` is for other services: it sends TEXT to an existing conversation,
 reopening a closed one, and exits 4 when that conversation cannot be resumed.
 Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
+
+With AGENT_WAKE_URL set, managed wakes are kept by that Agent Wake service in
+place of files on this Mac: every Mac sees one list, and each Mac's worker checks
+and delivers the wakes of the conversations it hosts.
 """
 
 import argparse
@@ -37,7 +42,9 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+import urllib.error
+from urllib.parse import urlencode, urlsplit
+import urllib.request
 
 STATE = Path(os.environ.get("AGENT_WAKE_STATE_DIR") or
              Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-wake")
@@ -561,7 +568,7 @@ def deliver_message(argv):
                rex_block=None, cwd=str(cwd), resume=opts.agent == "codex", deadline=None,
                phase="ready", ready_at=now, next_check=now)
     with store_lock():
-        for _, row in saved_jobs():
+        for _, row in saved_jobs(owner=(opts.agent, opts.session)):
             if (row["trigger"] == MESSAGE and row["args"] == job["args"] and row["phase"] == "ready"
                     and row["agent_session"] == opts.session):
                 print(f"reused {row['id']}: already waiting for {target(row)}")
@@ -650,11 +657,10 @@ def rebind_verdict(job_id, review_id, old_origin, recover_unregistered=False):
             or (destination.scheme == "https" and VERDICT_COMMAND not in route)):
         raise SystemExit("set the destination Verdict origin and its matching command for HTTPS")
     path = STATE / f"{job_id}.json"
-    try:
-        original = path.read_bytes()
-    except FileNotFoundError:
-        raise SystemExit(f"wake {job_id} has no receipt; reconcile delivery first") from None
-    job = json.loads(original)
+    job = read_record(path)
+    if not job:
+        raise SystemExit(f"wake {job_id} has no receipt; reconcile delivery first")
+    original = path.read_bytes() if path.exists() else None  # a legacy receipt is always a local file
     if (job["id"] != job_id or job["trigger"] != "verdict" or job["args"] != [review_id]
             or job["env"].get(VERDICT_URL) != old_origin or not job.get("agent_session")
             or (job.get("deadline") is not None and job["deadline"] - time.time() <= 300)):
@@ -708,6 +714,12 @@ HISTORY_SECONDS = 30 * 86400
 
 
 def write_record(path, data):
+    wake = cloud_wake(path)
+    if wake and isinstance(data, dict) and data.get("phase"):
+        cloud_write(wake, data)
+        if path.exists():
+            set_aside(path)  # saved here before this Mac used the service
+        return
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as staging:
         temporary = Path(staging.name)
         try:
@@ -728,6 +740,13 @@ def store_lock():
 
 
 def read_record(path):
+    wake = cloud_wake(path)
+    if wake and not path.exists():
+        return cloud_read(wake)
+    return read_file(path)
+
+
+def read_file(path):
     try:
         row = json.loads(path.read_text())
         if isinstance(row, dict):
@@ -741,6 +760,11 @@ def due_jobs(now, seen):
     """(next_check, path) of every wake due for a worker step. `seen` keeps the
     stat signature of files that cannot become due as they are (finished wakes,
     foreign files), so an idle pass reads only the live ones."""
+    if cloud():
+        with MIRROR_LOCK:
+            return sorted((job["next_check"], STATE / f"{wake}.json") for wake, job in (MIRROR or {}).items()
+                          if job.get("phase") in ("ready", "waiting") and job.get("next_check") is not None
+                          and job["next_check"] <= now)
     due, present = [], set()
     with os.scandir(STATE) as entries:
         for entry in entries:
@@ -769,11 +793,261 @@ def due_jobs(now, seen):
     return sorted(due)
 
 
-def saved_jobs():
+def saved_jobs(owner=None, slim=False):
+    """(path, record) of every wake; with `owner`, only that conversation's.
+    A `slim` record lacks its environment and must not be written back."""
     for path in sorted(STATE.glob("*.json")):
-        row = read_record(path)
-        if row and row.get("id") == path.stem and canonical_trigger(row.get("trigger")) in (*TRIGGERS, "watch-disk"):
+        row = read_file(path)
+        if (row and row.get("id") == path.stem and canonical_trigger(row.get("trigger")) in (*TRIGGERS, "watch-disk")
+                and (not owner or (row.get("agent"), row.get("agent_session")) == tuple(owner))):
             yield path, row
+    if cloud():
+        yield from cloud_jobs(owner, slim)
+
+
+# With AGENT_WAKE_URL set the service keeps every managed wake and this Mac only
+# checks and delivers the ones it hosts. A record still has a path, which names
+# it; no file is behind it. Writes carry the version they replace.
+ON_A_WORKER = ("waiting", "ready", "sending")
+BOOKKEEPING = {"checked_at", "next_check", "last_ok_at"}
+TOUCH_SECONDS = 300  # how stale a wake's saved check times may get
+SYNC_SECONDS = 30  # how soon this worker sees a change made on another Mac
+VERSIONS = {}  # wake id -> version this process last read or wrote
+MIRROR = None  # worker only: the wakes this Mac hosts, by id
+MIRROR_LOCK = threading.RLock()
+UNSAVED = set()  # worker only: wakes whose check times are newer than the service's
+UNSENT = set()  # worker only: wakes whose last change the service has not accepted yet
+TOUCHED = {}  # worker only: wake id -> when its check times were last saved
+TOKEN = []
+PATIENCE = [10]  # seconds to wait for the service; a turn hook waits less
+
+
+class Unreachable(OSError):
+    """The service did not answer, or this Mac has no working token for it."""
+
+
+class Conflict(OSError):
+    """Another process changed the wake after this one read it."""
+
+
+def cloud():
+    return (os.environ.get("AGENT_WAKE_URL") or "").rstrip("/")
+
+
+def this_host():
+    return os.environ.get("AGENT_WAKE_HOST") or socket.gethostname().split(".")[0]
+
+
+def cloud_call(method, path, body=None):
+    if not TOKEN:
+        try:
+            TOKEN.append(os.environ.get("AGENT_WAKE_TOKEN") or subprocess.run(
+                json.loads(os.environ["AGENT_WAKE_TOKEN_COMMAND"]), capture_output=True, text=True,
+                timeout=5, check=True).stdout.strip())
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            raise Unreachable("could not read this Mac's Agent Wake token: set AGENT_WAKE_TOKEN or "
+                              f"AGENT_WAKE_TOKEN_COMMAND, a JSON argument list ({type(error).__name__})") from None
+    request = urllib.request.Request(
+        cloud() + path, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"authorization": f"Bearer {TOKEN[0]}", "content-type": "application/json", "user-agent": "agent-wake"})
+    try:
+        try:
+            with urllib.request.urlopen(request, timeout=PATIENCE[0]) as reply:
+                return reply.status, json.load(reply)
+        except urllib.error.HTTPError as error:
+            if error.code not in (404, 409):
+                raise Unreachable(f"the Agent Wake service answered HTTP {error.code}") from None
+            return error.code, json.load(error)
+    except Unreachable:
+        raise
+    except (OSError, ValueError) as error:
+        raise Unreachable(f"the Agent Wake service is unreachable ({type(error).__name__})") from None
+
+
+def cloud_wake(path):
+    """The wake ID when `path` names a managed record that the service keeps."""
+    return path.stem if cloud() and re.fullmatch(r"[0-9a-f]{8}\.json", path.name) else None
+
+
+def copy_of(job):
+    return json.loads(json.dumps(job))
+
+
+def cloud_read(wake):
+    with MIRROR_LOCK:
+        if MIRROR is not None and wake in MIRROR:
+            return copy_of(MIRROR[wake])
+    status, found = cloud_call("GET", f"/v1/wakes/{wake}")
+    if status != 200:
+        return None
+    VERSIONS[wake] = found["v"]
+    return found["job"]
+
+
+def cloud_write(wake, job, resend=False):
+    if "env" not in job:
+        raise ValueError("a wake listed without its environment cannot be saved")
+    job.setdefault("host", this_host())
+    with MIRROR_LOCK:
+        held = MIRROR.get(wake) if MIRROR is not None else None
+        if (held is not None and not resend
+                and {key for key in held.keys() | job.keys() if held.get(key) != job.get(key)} <= BOOKKEEPING):
+            MIRROR[wake] = copy_of(job)  # routine check times: the next sync saves them
+            UNSAVED.add(wake)
+            return
+    try:
+        if UNSENT and not resend:  # known to be down: do not make every wake wait out a timeout
+            raise Unreachable("the Agent Wake service is unreachable")
+        status, result = cloud_call("PUT", f"/v1/wakes/{wake}", {"v": VERSIONS.get(wake, 0), "job": job})
+    except Unreachable:
+        if MIRROR is None:
+            raise
+        with MIRROR_LOCK:  # the worker carries on and saves the change when the service answers again
+            MIRROR[wake] = copy_of(job)
+            UNSENT.add(wake)
+        return
+    with MIRROR_LOCK:
+        UNSENT.discard(wake)
+        if status != 200:
+            VERSIONS.pop(wake, None)
+            if MIRROR is not None:
+                MIRROR.pop(wake, None)
+            raise Conflict(f"wake {wake} was changed elsewhere; run the command again")
+        VERSIONS[wake] = result["v"]
+        if MIRROR is None:
+            STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (STATE / "nudge").touch()  # this Mac's worker picks the change up at once
+            return
+        UNSAVED.discard(wake)
+        TOUCHED[wake] = time.time()
+        if job["host"] == this_host() and job.get("phase") in ON_A_WORKER:
+            MIRROR[wake] = copy_of(job)
+        else:
+            MIRROR.pop(wake, None)
+
+
+def cloud_jobs(owner=None, slim=False):
+    with MIRROR_LOCK:
+        held = None if MIRROR is None else [copy_of(job) for _, job in sorted(MIRROR.items())]
+    if held is None:
+        query = ({"slim": "1"} if slim else {}) | ({"agent": owner[0], "session": owner[1]} if owner else {})
+        found = cloud_call("GET", "/v1/wakes?" + urlencode(query))[1]["wakes"]
+        if not slim:
+            VERSIONS.update((entry["job"]["id"], entry["v"]) for entry in found)
+        held = [entry["job"] for entry in found]
+    for job in held:
+        if not owner or (job.get("agent"), job.get("agent_session")) == tuple(owner):
+            yield STATE / f"{job['id']}.json", job
+
+
+def cloud_sync(busy=()):
+    """Bring the worker's mirror level with the service and save due check times."""
+    now = time.time()
+    with MIRROR_LOCK:
+        unsent = sorted(UNSENT)
+    for wake in unsent:
+        with MIRROR_LOCK:
+            job = copy_of(MIRROR[wake]) if wake in MIRROR else None
+        if job:
+            try:
+                cloud_write(wake, job, resend=True)
+            except Conflict:
+                pass  # someone else moved it on; the sync below brings their version
+        if wake in UNSENT:
+            raise Unreachable("the Agent Wake service is unreachable; changes are waiting on this Mac")
+    with MIRROR_LOCK:
+        known = {wake: VERSIONS[wake] for wake in MIRROR if wake in VERSIONS}
+        touch = {wake: {key: MIRROR[wake][key] for key in BOOKKEEPING if isinstance(MIRROR[wake].get(key), (int, float))}
+                 for wake in UNSAVED if wake in known and now - TOUCHED.get(wake, 0) >= TOUCH_SECONDS}
+    result = cloud_call("POST", "/v1/sync", {"host": this_host(), "known": known, "touch": touch})[1]
+    with MIRROR_LOCK:
+        for wake in touch:
+            TOUCHED[wake] = now
+            UNSAVED.discard(wake)
+        for found in result["changed"]:
+            wake = found["job"]["id"]
+            if wake not in busy:
+                MIRROR[wake], VERSIONS[wake] = found["job"], found["v"]
+                UNSAVED.discard(wake)
+        for wake in result["gone"]:
+            if wake not in busy:
+                MIRROR.pop(wake, None)
+                VERSIONS.pop(wake, None)
+                UNSAVED.discard(wake)
+
+
+def set_aside(path):
+    (STATE / "migrated").mkdir(mode=0o700, exist_ok=True)
+    path.replace(STATE / "migrated" / path.name)
+
+
+def migrate_local():
+    """Move the managed wakes saved on this Mac into the service. Legacy jobs and disk watches stay."""
+    def move(path):
+        job = read_file(path)
+        if job and job.get("id") == path.stem and job.get("phase"):
+            try:
+                write_record(path, job)
+            except Conflict:
+                set_aside(path)  # an earlier run already uploaded it
+            return 1
+        return 0
+    with store_lock(), concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        return sum(pool.map(move, sorted(STATE.glob("*.json"))))
+
+
+def changed_since(marks, name):
+    try:
+        stamp = (STATE / name).stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    changed = marks.get(name) != stamp
+    marks[name] = stamp
+    return changed
+
+
+def release_idle(now):
+    """A Rex Claude that ended its turn gets the wakes held for it at once. Call under store_lock."""
+    for path, job in saved_jobs():
+        if (job.get("mode") == "rex-claude" and job.get("phase") == "ready" and job.get("rex_block")
+                and (job.get("next_check") or 0) > now):
+            turn = read_record(rex_turn_path(job["rex_block"])) or {}
+            if (turn.get("state") == "idle" and turn.get("session") == job["agent_session"]
+                    and turn.get("at", 0) > job.get("sending_at", 0)):
+                write_record(path, job | {"next_check": now})
+
+
+def cloud_round(now, last_sync, marks, busy):
+    """The service's share of one worker pass. Returns when the mirror was last brought level."""
+    wrote, turned = changed_since(marks, "nudge"), changed_since(marks, "rex/turned")
+    try:
+        if wrote or now - last_sync >= SYNC_SECONDS:
+            last_sync = now
+            cloud_sync(busy)
+            turned = True
+        if turned:
+            with store_lock():
+                adopt_rex_claude(now)
+                release_idle(now)
+    except (Unreachable, Conflict) as error:
+        print(f"agent-wake: {error}", file=sys.stderr, flush=True)
+    return last_sync
+
+
+def claim(identity):
+    """A conversation resumed on this Mac brings its open wakes along."""
+    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
+    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
+    block = os.environ.get("REX_BLOCK", "")
+    with store_lock():
+        for path, job in saved_jobs(owner=identity):
+            if job.get("phase") in ("waiting", "ready") and job.get("host") not in (None, this_host()):
+                moved = job | {"host": this_host(), "env": env | verdict_route(job["env"]), "next_check": time.time()}
+                if job.get("mode") == "rex-claude" and re.fullmatch(REX_BLOCK_ID, block):
+                    moved["rex_block"] = block
+                if moved.get("mode") == "resume-only" and moved["phase"] == "ready":
+                    moved["next_check"] = None
+                write_record(path, moved)
 
 
 def rex_json(*args, env=None):
@@ -858,7 +1132,7 @@ def rex_wait_lifecycle(action, identity, block, env=None, *, remote_pid=None):
             return
         if not parked and action in ("start", "close"):
             return
-        waiting = {canonical_trigger(job["trigger"]) for _, job in saved_jobs()
+        waiting = {canonical_trigger(job["trigger"]) for _, job in saved_jobs(owner=identity)
                    if (job.get("agent"), job.get("agent_session")) == identity and job.get("phase") == "waiting"}
         review = "verdict" in waiting
         if waiting and parked and parked.get("review", False) == review:
@@ -949,6 +1223,7 @@ def rex_hook(argv):
     parser.add_argument("agent", choices=("codex", "claude", "pi"))
     parser.add_argument("action", choices=("start", "stop"))
     opts = parser.parse_args(argv)
+    PATIENCE[0] = 3  # the agent's turn waits on this hook
     try:
         if opts.agent == "pi":
             session = os.environ.get("PI_SESSION_FILE")
@@ -975,7 +1250,7 @@ def rex_hook(argv):
                 rex_wait_lifecycle(opts.action, identity, block)
             elif opts.agent == "codex" and opts.action == "stop" and any(
                 job.get("phase") == "waiting" and (job.get("agent"), job.get("agent_session")) == identity
-                for _, job in saved_jobs()
+                for _, job in saved_jobs(owner=identity)
             ):
                 rex_wake_changed({"agent": opts.agent, "agent_session": session}, "arm")
     except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
@@ -992,6 +1267,8 @@ def adopt_rex_claude(now):
         turn = read_record(path) or {}
         if turn.get("at", 0) >= panes.get(turn.get("session"), (0,))[0]:
             panes[turn.get("session")] = (turn.get("at", 0), path.stem[len("turn-"):])
+    if cloud() and MIRROR is None:
+        return  # the worker does this from its mirror
     for path, job in saved_jobs():
         if (job.get("agent") == "claude" and job.get("mode") in ("resume-only", "rex-claude")
                 and job.get("phase") in ("waiting", "ready") and job.get("agent_session") in panes
@@ -1007,6 +1284,9 @@ def rex_claude_turn(action, session, block):
     with store_lock():
         write_record(rex_turn_path(block), {"session": session, "at": now,
                                             "state": "idle" if action == "stop" else "busy"})
+        if cloud():
+            (STATE / "rex" / "turned").touch()  # the worker adopts the pane and releases held wakes
+            return
         adopt_rex_claude(now)
         if action != "stop":
             return
@@ -1033,8 +1313,9 @@ def save_wake(job):
     # observation distinguishes it from another call for the same delivery.
     reopenable = {"queued", "uncertain", "acknowledged"}
     reopen = {}
+    owner = (job.get("agent"), job.get("agent_session"))
     if job["trigger"] == "verdict":
-        candidates = [(path, row) for path, row in saved_jobs()
+        candidates = [(path, row) for path, row in saved_jobs(owner=owner)
                       if row.get("phase") in reopenable and same_review(row, job)]
         if candidates:
             state, _ = verdict_state(job)
@@ -1042,7 +1323,7 @@ def save_wake(job):
                 reopen = dict(candidates)
     with store_lock():
         superseded = []
-        for path, row in saved_jobs():
+        for path, row in saved_jobs(owner=owner):
             if not same_review(row, job):
                 continue
             if not row.get("phase"):
@@ -1299,13 +1580,19 @@ def worker_healthy():
 
 
 def worker(once=False):
+    global MIRROR
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("agent-wake worker already running for this state directory") from None
+        if cloud():
+            MIRROR = {}
+            migrate_local()
+            cloud_sync()
         recover_interrupted()
+        last_sync, marks = time.time(), {}
         last_heartbeat = 0
         last_pruned = 0
         running, seen = {}, {}
@@ -1318,21 +1605,30 @@ def worker(once=False):
                 if now - last_pruned >= 3600:
                     prune_history(now)
                     last_pruned = now
+                if cloud():
+                    last_sync = cloud_round(now, last_sync, marks, {path.stem for path in running})
                 for path, future in list(running.items()):
                     if future.done():
                         del running[path]
                         try:
                             future.result()
+                        except Conflict as error:
+                            print(f"agent-wake: {error}", file=sys.stderr, flush=True)
+                            last_sync = 0  # fetch the other writer's version now
                         except Exception as error:
                             print(f"Wake {path.stem} failed a worker step ({type(error).__name__})",
                                   file=sys.stderr, flush=True)
-                            mark_worker_error(path)
+                            try:
+                                mark_worker_error(path)
+                            except (Unreachable, Conflict):
+                                last_sync = 0
                 due = [(at, path) for at, path in due_jobs(now, seen) if path not in running]
                 for _, path in due[:12 - len(running)]:
                     running[path] = executor.submit(advance, path, now)
                 if once:
                     for future in running.values():
                         future.result()
+                    MIRROR = None
                     return
                 time.sleep(1)
 
@@ -1375,10 +1671,8 @@ def status_rows(identity=None, doctor=False, label_timeout=4):
     rows = []
     keys = ("id", "trigger", "agent", "agent_session", "phase", "armed", "checked_at", "last_ok_at",
             "next_check", "deadline", "error", "task", "ready_at", "done_at", "queued_at",
-            "resume_result", "acknowledged_at", "uncertain_at", "finished_at", "mode")
-    for path, job in saved_jobs():
-        if identity and (job.get("agent"), job.get("agent_session")) != identity:
-            continue
+            "resume_result", "acknowledged_at", "uncertain_at", "finished_at", "mode", "host")
+    for path, job in saved_jobs(owner=identity, slim=True):
         row = {key: job.get(key) for key in keys}
         row["target"] = target(job)
         if row["queued_at"] is not None and row["done_at"] is not None:
@@ -1411,6 +1705,8 @@ def verified_identity():
 
 
 def resume_context(identity):
+    if cloud():
+        claim(identity)
     rows = status_rows(identity, label_timeout=1)
     waiting = sorted((row for row in rows if row.get("review") and row["phase"] == "waiting"),
                      key=lambda row: row.get("checked_at") or 0, reverse=True)[:8]
@@ -1490,7 +1786,9 @@ def transfer(wake_id, source):
             raise SystemExit("Could not verify a native destination for this conversation")
         new_owner["env"] = new_owner["env"] | verdict_route(job["env"])
         candidate = job | new_owner
-        if any(same_wait(row, candidate) for _, row in saved_jobs()):
+        if cloud():
+            candidate["host"] = this_host()
+        if any(same_wait(row, candidate) for _, row in saved_jobs(owner=new_identity)):
             raise SystemExit("The destination already owns a wake for this review")
         candidate.update(resume=False, next_check=time.time())
         if candidate["mode"] == "resume-only" and candidate["phase"] == "ready":
@@ -1507,7 +1805,7 @@ def register_pi():
     if identity[0] != "pi" or not path or pi_request(path, identity[1]) != "ready":
         raise SystemExit("Could not verify this Pi session's inbox")
     with store_lock():
-        for record, job in saved_jobs():
+        for record, job in saved_jobs(owner=identity):
             if (job.get("agent"), job.get("agent_session")) == identity and job.get("mode") == "pi-inbox":
                 if job.get("phase") not in ("waiting", "ready"):
                     continue
@@ -1539,7 +1837,7 @@ def recover_legacy(wake_id, apply=False):
         candidate = job | {"phase": "waiting", "mode": "pi-inbox" if job.get("pi_socket") else "native",
                            "next_check": time.time(), "deadline": None, "task": state.get("task"),
                            "every": 15, "resume": False}
-        if any(same_wait(row, candidate) for _, row in saved_jobs()):
+        if any(same_wait(row, candidate) for _, row in saved_jobs(owner=verified_identity())):
             raise SystemExit("This conversation already has a managed wake for the review")
         write_record(path, candidate)
     print(f"recovered {wake_id}: {target(candidate)}")
@@ -1568,6 +1866,9 @@ def show_status(mine=False, as_json=False, doctor=False):
         print(json.dumps({"worker": "running" if heartbeat else "unavailable", "wakes": rows}))
         return
     print(f"Worker: {'running' if heartbeat else 'no recent local heartbeat'}")
+    if doctor and cloud():
+        for seen in cloud_call("GET", "/v1/hosts")[1]["hosts"]:
+            print(f"Mac {seen['name']}: its worker last asked the service {max(0, int(time.time() - seen['seen_at'] / 1000))} s ago")
     for row in rows:
         if row["phase"] == "legacy-log":
             print(f"{row['id']}  legacy-log  {row['log']}")
@@ -1575,6 +1876,7 @@ def show_status(mine=False, as_json=False, doctor=False):
         event = f"verdict {row['review']}" if row.get("review") else row["trigger"]
         timing = " ".join(f"{key}={datetime.fromtimestamp(row[key]).astimezone().isoformat(timespec='seconds')}"
                           for key in ("checked_at", "next_check", "deadline") if row.get(key) is not None)
+        timing += f" host={row['host']}" if row.get("host") else ""
         error = f"  {row['error']}" if row.get("error") else ""
         recovery = f"  {row['recovery']}" if row.get("recovery") else ""
         print(f"{row['id']}  {row['phase']}  {event}  {row['target']}  {timing}{error}{recovery}")
@@ -1608,6 +1910,11 @@ def command(argv):
         parser.add_argument("--from-session", required=True)
         opts = parser.parse_args(args)
         transfer(opts.id, (opts.from_agent, opts.from_session))
+    elif name == "migrate":
+        parser.parse_args(args)
+        if not cloud():
+            parser.error("set AGENT_WAKE_URL to the Agent Wake service first")
+        print(f"moved {migrate_local()} wake(s) from this Mac into {cloud()}")
     elif name == "resume-context":
         parser.parse_args(args)
         context = resume_context(verified_identity())
@@ -1633,7 +1940,7 @@ def main(argv):
         return rex_hook(argv[1:])
     if argv[:1] == ["run"]:
         return run_job(argv[1])
-    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer",
+    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate",
                             "resume-context", "register-pi", "publish-hook"):
         return command(argv)
     if argv[:1] == ["cancel"]:
@@ -1672,4 +1979,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    try:
+        main(sys.argv[1:])
+    except (Unreachable, Conflict) as error:
+        raise SystemExit(f"agent-wake: {error}") from None
